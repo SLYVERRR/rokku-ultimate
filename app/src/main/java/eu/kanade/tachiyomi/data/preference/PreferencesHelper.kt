@@ -235,7 +235,7 @@ class PreferencesHelper(val context: Context, val preferenceStore: PreferenceSto
 
     fun removeAfterMarkedAsRead() = preferenceStore.getBoolean(Keys.removeAfterMarkedAsRead, false)
 
-    fun libraryUpdateInterval() = preferenceStore.getInt(Keys.libraryUpdateInterval, 24)
+    fun libraryUpdateInterval() = preferenceStore.getInt(Keys.libraryUpdateInterval, 6)
 
     /** Minutes since midnight (0..1439) used as the target time when [libraryUpdateInterval] is [LIBRARY_UPDATE_INTERVAL_CUSTOM]. */
     fun libraryUpdateCustomTimeOfDay() = preferenceStore.getInt(Keys.libraryUpdateCustomTimeOfDay, 7 * 60)
@@ -249,7 +249,7 @@ class PreferencesHelper(val context: Context, val preferenceStore: PreferenceSto
 
     fun libraryUpdateMangaRestriction() = preferenceStore.getStringSet(
         "library_update_manga_restriction",
-        setOf(MANGA_HAS_UNREAD, MANGA_NON_COMPLETED, MANGA_NON_READ, MANGA_CANCELLED),
+        setOf(MANGA_HAS_UNREAD, MANGA_NON_COMPLETED, MANGA_NON_READ, MANGA_CANCELLED, MANGA_OUTSIDE_RELEASE_PERIOD),
     )
 
     fun libraryUpdateCategories() = preferenceStore.getStringSet("library_update_categories", emptySet())

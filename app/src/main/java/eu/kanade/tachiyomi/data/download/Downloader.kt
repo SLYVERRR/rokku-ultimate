@@ -48,7 +48,6 @@ import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import nl.adaptivity.xmlutil.serialization.XML
@@ -200,8 +199,11 @@ class Downloader(
             val activeDownloadsFlow = combine(
                 queueState,
                 downloadPreferences.parallelSourceLimit().changes(),
-            ) { queue, parallelSourceLimit -> queue to parallelSourceLimit }
-                .transformLatest { (queue, parallelSourceLimit) ->
+                downloadPreferences.parallelChapterPerSourceLimit().changes(),
+            ) { queue, parallelSourceLimit, parallelChaptersPerSource ->
+                Triple(queue, parallelSourceLimit, parallelChaptersPerSource)
+            }
+                .transformLatest { (queue, parallelSourceLimit, parallelChaptersPerSource) ->
                     while (true) {
                         val activeDownloads = queue.asSequence()
                             // Ignore completed downloads, leave them in the queue
@@ -212,9 +214,10 @@ class Downloader(
                             }
                             .groupBy { it.source }
                             .toList()
-                            // Concurrently download from up to `parallelSourceLimit` different sources
+                            // Concurrently download from up to `parallelSourceLimit` different sources,
+                            // up to `parallelChaptersPerSource` chapters per source
                             .take(parallelSourceLimit)
-                            .map { (_, downloads) -> downloads.first() }
+                            .flatMap { (_, downloads) -> downloads.take(parallelChaptersPerSource) }
                         emit(activeDownloads)
 
                         if (activeDownloads.isEmpty()) break
@@ -289,17 +292,26 @@ class Downloader(
         val wasEmpty = queueState.value.isEmpty()
         // Called in background thread, the operation can be slow with SAF.
         val chaptersWithoutDir = async {
+            val existingNames = provider.findMangaDir(manga, source)
+                ?.listFiles()
+                ?.mapNotNullTo(HashSet()) { it.name }
+                .orEmpty()
             chapters
                 // Filter out those already downloaded.
-                .filter { provider.findChapterDir(it, manga, source) == null }
+                .filter { chapter ->
+                    existingNames.isEmpty() || provider.getValidChapterDirNames(chapter).none { dirName ->
+                        dirName in existingNames || "$dirName.cbz" in existingNames
+                    }
+                }
                 // Add chapters to queue from the start.
                 .sortedByDescending { it.source_order }
         }
 
+        val queuedChapterIds = queueState.value.mapNotNullTo(HashSet()) { it.chapter.id }
         // Runs in main thread (synchronization needed).
         val chaptersToQueue = chaptersWithoutDir.await()
             // Filter out those already enqueued.
-            .filter { chapter -> queueState.value.none { it.chapter.id == chapter.id } }
+            .filter { chapter -> chapter.id !in queuedChapterIds }
             // Create a download for each one.
             .map { Download(source, manga, it) }
 
@@ -383,28 +395,35 @@ class Downloader(
                 reIndexedPages
             }
 
-            // Delete all temporary (unfinished) files
-            tmpDir.listFiles().orEmpty()
-                .filter { it.name.orEmpty().endsWith(".tmp") }
-                .forEach { it.delete() }
-
-            download.status = Download.State.DOWNLOADING
-
-            // Get all the URLs to the source images, fetch pages if necessary
-            pageList.filter { it.imageUrl.isNullOrEmpty() }.forEach { page ->
-                page.status = Page.State.LoadPage
-                try {
-                    page.imageUrl = download.source.getImageUrl(page)
-                } catch (e: Throwable) {
-                    page.status = Page.State.Error
+            // Delete all temporary (unfinished) files and snapshot existing completed page files once
+            val existingPageFiles = mutableListOf<Pair<String, UniFile>>()
+            tmpDir.listFiles().orEmpty().forEach { file ->
+                val name = file.name.orEmpty()
+                if (name.endsWith(".tmp")) {
+                    file.delete()
+                } else {
+                    existingPageFiles.add(name to file)
                 }
             }
 
-            // Start downloading images, consider we can have downloaded images already
+            download.status = Download.State.DOWNLOADING
+
+            val digitCount = pageList.size.toString().length.coerceAtLeast(3)
+
+            // Resolve page image URLs and download images concurrently in a single pipeline
             pageList.asFlow()
                 .flatMapMerge(concurrency = downloadPreferences.parallelPageLimit().get()) { page ->
                     flow {
-                        withIOContext { getOrDownloadImage(page, download, tmpDir) }
+                        withIOContext {
+                            getOrDownloadImage(
+                                page = page,
+                                download = download,
+                                tmpDir = tmpDir,
+                                chapName = chapName,
+                                digitCount = digitCount,
+                                existingPageFiles = existingPageFiles,
+                            )
+                        }
                         emit(page)
                     }.flowOn(Dispatchers.IO)
                 }
@@ -487,27 +506,42 @@ class Downloader(
         page: Page,
         download: Download,
         tmpDir: UniFile,
+        chapName: String,
+        digitCount: Int,
+        existingPageFiles: List<Pair<String, UniFile>>,
     ) {
-        // If the image URL is empty, do nothing
-        if (page.imageUrl == null) {
+        if (page.imageUrl.isNullOrEmpty()) {
+            page.status = Page.State.LoadPage
+            try {
+                page.imageUrl = download.source.getImageUrl(page)
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                page.status = Page.State.Error
+                return
+            }
+        }
+
+        // If the image URL is still empty, do nothing
+        val imageUrl = page.imageUrl
+        if (imageUrl.isNullOrEmpty()) {
             return
         }
 
-        val digitCount = (download.pages?.size ?: 0).toString().length.coerceAtLeast(3)
         val filename = String.format("%0${digitCount}d", page.number)
 
-        // Try to find the image file (a leftover .tmp from an interrupted download doesn't count)
-        val imageFile = tmpDir.listFiles().orEmpty().find { isDownloadedPageImage(it.name.orEmpty(), filename) }
+        // Try to find the image file from the initial directory snapshot (avoids repeated SAF listFiles())
+        val imageFile = existingPageFiles.firstOrNull { (name, _) ->
+            isDownloadedPageImage(name, filename)
+        }?.second
 
-        val chapName = download.chapter.preferredChapterName(context, download.manga, preferences)
         try {
             // If the image is already downloaded, do nothing. Otherwise download from network
             val file = when {
                 imageFile != null -> imageFile
 
-                chapterCache.isImageInCache(page.imageUrl!!) -> moveImageFromCache(
+                chapterCache.isImageInCache(imageUrl) -> moveImageFromCache(
                     chapterCache.getImageFile(
-                        page.imageUrl!!,
+                        imageUrl,
                     ),
                     tmpDir,
                     filename,
@@ -517,7 +551,7 @@ class Downloader(
             }
 
             // When the page is ready, set page path, progress (just in case) and status
-            splitTallImageIfNeeded(page, tmpDir)
+            splitTallImageIfNeeded(page, tmpDir, file)
 
             page.uri = file.uri
             page.progress = 100
@@ -547,8 +581,9 @@ class Downloader(
     ): UniFile {
         page.status = Page.State.DownloadImage
         page.progress = 0
+        var tmpFile: UniFile? = null
         return flow {
-            val file = tmpDir.findFile("$filename.tmp") ?: tmpDir.createFile("$filename.tmp")!!
+            val file = tmpFile ?: tmpDir.createFile("$filename.tmp")!!.also { tmpFile = it }
             try {
                 source.getImage(page, file.length()).use { response ->
                     response.body.source().saveTo(
@@ -562,15 +597,16 @@ class Downloader(
             } catch (e: HttpException) {
                 if (e.code == 416) {
                     file.delete()
+                    tmpFile = null
                 }
                 throw e
             }
             emit(file)
         }
-            // Retry 3 times, waiting 2, 4 and 8 seconds between attempts.
+            // Retry 3 times, waiting 1, 2 and 4 seconds between attempts.
             .retryWhen { _, attempt ->
                 if (attempt < 3) {
-                    delay((2L shl attempt.toInt()) * 1000)
+                    delay((1L shl attempt.toInt()) * 1000)
                     true
                 } else {
                     false
@@ -618,13 +654,11 @@ class Downloader(
                 fileName.startsWith("${pagePrefix}__001.")
             )
 
-    private fun splitTallImageIfNeeded(page: Page, tmpDir: UniFile) {
+    private fun splitTallImageIfNeeded(page: Page, tmpDir: UniFile, imageFile: UniFile) {
         if (!preferences.splitTallImages().get()) return
 
         try {
             val fileName = "%03d".format(Locale.ENGLISH, page.number)
-            val imageFile = tmpDir.listFiles()?.firstOrNull { it.name.orEmpty().startsWith(fileName) }
-                ?: throw Error(context.getString(MR.strings.download_notifier_split_page_not_found, page.number))
 
             // Check if the original page was previously split before then skip.
             if (imageFile.name.orEmpty().startsWith("${fileName}__")) return
@@ -662,17 +696,14 @@ class Downloader(
      * @param chapter the chapter.
      * @param chapterUrl the resolved URL for the chapter.
      */
-    private fun createComicInfoFile(
+    private suspend fun createComicInfoFile(
         dir: UniFile,
         manga: Manga,
         chapter: Chapter,
         source: HttpSource,
     ) {
         val categories = manga.id?.let { mangaId ->
-            // FIXME: Don't do blocking
-            runBlocking {
-                getCategories.awaitByMangaId(mangaId)
-            }
+            getCategories.awaitByMangaId(mangaId)
         }
             .orEmpty()
             .map { it.name.trim() }

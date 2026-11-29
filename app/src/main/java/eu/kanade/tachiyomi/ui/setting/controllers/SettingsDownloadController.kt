@@ -56,15 +56,22 @@ class SettingsDownloadController : SettingsLegacyController() {
         intListPreference(activity) {
             bindTo(downloadPreferences.parallelSourceLimit())
             titleRes = MR.strings.pref_download_concurrent_sources
-            entries = (1..10).map { it.toString() }
-            entryValues = (1..10).toList()
+            entries = (1..15).map { it.toString() }
+            entryValues = (1..15).toList()
+        }
+        intListPreference(activity) {
+            bindTo(downloadPreferences.parallelChapterPerSourceLimit())
+            titleRes = MR.strings.pref_download_concurrent_chapters_per_source
+            summaryRes = MR.strings.pref_download_concurrent_chapters_per_source_summary
+            entries = (1..5).map { it.toString() }
+            entryValues = (1..5).toList()
         }
         intListPreference(activity) {
             bindTo(downloadPreferences.parallelPageLimit())
             titleRes = MR.strings.pref_download_concurrent_pages
             summaryRes = MR.strings.pref_download_concurrent_pages_summary
-            entries = (1..15).map { it.toString() }
-            entryValues = (1..15).toList()
+            entries = (1..20).map { it.toString() }
+            entryValues = (1..20).toList()
         }
         intListPreference(activity) {
             bindTo(downloadPreferences.pauseBelowFreeSpaceMb())

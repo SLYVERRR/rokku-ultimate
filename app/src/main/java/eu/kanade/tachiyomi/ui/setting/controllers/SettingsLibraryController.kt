@@ -148,6 +148,7 @@ class SettingsLibraryController : SettingsLegacyController() {
                 titleRes = MR.strings.library_update_frequency
                 entriesRes = arrayOf(
                     MR.strings.manual,
+                    MR.strings.every_6_hours,
                     MR.strings.every_12_hours,
                     MR.strings.daily,
                     MR.strings.every_2_days,
@@ -155,8 +156,8 @@ class SettingsLibraryController : SettingsLegacyController() {
                     MR.strings.weekly,
                     MR.strings.custom,
                 )
-                entryValues = listOf(0, 12, 24, 48, 72, 168, LIBRARY_UPDATE_INTERVAL_CUSTOM)
-                defaultValue = 24
+                entryValues = listOf(0, 6, 12, 24, 48, 72, 168, LIBRARY_UPDATE_INTERVAL_CUSTOM)
+                defaultValue = 6
 
                 onChange { newValue ->
                     // Always cancel the previous task, it seems that sometimes they are not updated.
@@ -169,6 +170,20 @@ class SettingsLibraryController : SettingsLegacyController() {
                     }
                     true
                 }
+            }
+            intListPreference(activity) {
+                bindTo(libraryPreferences.parallelSourceLimit())
+                titleRes = MR.strings.pref_library_update_concurrent_sources
+                summaryRes = MR.strings.pref_library_update_concurrent_sources_summary
+                entries = (1..25).map { it.toString() }
+                entryValues = (1..25).toList()
+            }
+            intListPreference(activity) {
+                bindTo(libraryPreferences.parallelMangaPerSourceLimit())
+                titleRes = MR.strings.pref_library_update_concurrent_manga_per_source
+                summaryRes = MR.strings.pref_library_update_concurrent_manga_per_source_summary
+                entries = (1..6).map { it.toString() }
+                entryValues = (1..6).toList()
             }
             preference {
                 val pref = this

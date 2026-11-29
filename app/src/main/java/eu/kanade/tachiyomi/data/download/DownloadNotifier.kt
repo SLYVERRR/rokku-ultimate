@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -49,6 +50,8 @@ internal class DownloadNotifier(private val context: Context) {
      */
     private var isDownloading = false
 
+    private var lastProgressUpdate = 0L
+
     /**
      * Updated when error is thrown
      */
@@ -69,6 +72,7 @@ internal class DownloadNotifier(private val context: Context) {
      * those can only be dismissed by the user.
      */
     fun dismiss() {
+        lastProgressUpdate = 0L
         context.notificationManager.cancel(Notifications.ID_DOWNLOAD_CHAPTER)
         context.notificationManager.cancel(Notifications.ID_DOWNLOAD_PAUSED)
         context.notificationManager.cancel(Notifications.ID_DOWNLOAD_SUMMARY)
@@ -136,10 +140,18 @@ internal class DownloadNotifier(private val context: Context) {
      */
     @Synchronized
     fun onProgressChange(download: Download) {
+        val totalPages = download.pages?.size ?: return
+        val downloadedImages = download.downloadedImages
+        val now = SystemClock.elapsedRealtime()
+        val isFirstCall = !isDownloading
+        if (!isFirstCall && downloadedImages < totalPages && now - lastProgressUpdate < PROGRESS_UPDATE_INTERVAL_MS) {
+            return
+        }
+        lastProgressUpdate = now
+
         // Create notification
         with(notification) {
             // Check if first call.
-            val isFirstCall = !isDownloading
             if (isFirstCall) {
                 setSmallIcon(AR.drawable.stat_sys_download)
                 setAutoCancel(false)
@@ -159,7 +171,7 @@ internal class DownloadNotifier(private val context: Context) {
 
             val downloadingProgressText =
                 context.localeContext.getString(MR.strings.downloading_progress)
-                    .format(download.downloadedImages, download.pages!!.size)
+                    .format(downloadedImages, totalPages)
 
             if (preferences.hideNotificationContent().get()) {
                 setContentTitle(downloadingProgressText)
@@ -176,13 +188,15 @@ internal class DownloadNotifier(private val context: Context) {
             }
             setStyle(null)
             setCategory(null)
-            setProgress(download.pages!!.size, download.downloadedImages, false)
+            setProgress(totalPages, downloadedImages, false)
             setGroup(Notifications.GROUP_DOWNLOADS)
 
             // Displays the progress bar on notification
             show()
         }
-        showGroupSummary()
+        if (isFirstCall) {
+            showGroupSummary()
+        }
     }
 
     /**
@@ -223,6 +237,7 @@ internal class DownloadNotifier(private val context: Context) {
 
         // Reset initial values
         isDownloading = false
+        lastProgressUpdate = 0L
     }
 
     /**
@@ -253,6 +268,7 @@ internal class DownloadNotifier(private val context: Context) {
 
         // Reset download information
         isDownloading = false
+        lastProgressUpdate = 0L
     }
 
     /**
@@ -354,5 +370,10 @@ internal class DownloadNotifier(private val context: Context) {
         // Reset download information
         errorThrown = true
         isDownloading = false
+        lastProgressUpdate = 0L
+    }
+
+    companion object {
+        private const val PROGRESS_UPDATE_INTERVAL_MS = 250L
     }
 }

@@ -1034,8 +1034,14 @@
     <string name="download_location">Download location</string>
     <string name="only_download_over_wifi">Only download over Wi-Fi</string>
     <string name="pref_download_concurrent_sources">Simultaneous chapter downloads</string>
+    <string name="pref_download_concurrent_chapters_per_source">Simultaneous chapters per source</string>
+    <string name="pref_download_concurrent_chapters_per_source_summary">Download multiple chapters from the same source at once. Higher values are faster but may trigger rate limits</string>
     <string name="pref_download_concurrent_pages">Simultaneous page downloads</string>
     <string name="pref_download_concurrent_pages_summary">Higher values may speed up downloads but use more bandwidth and memory at once</string>
+    <string name="pref_library_update_concurrent_sources">Simultaneous source updates</string>
+    <string name="pref_library_update_concurrent_sources_summary">Number of different sources checked at the same time during library updates</string>
+    <string name="pref_library_update_concurrent_manga_per_source">Simultaneous manga per source</string>
+    <string name="pref_library_update_concurrent_manga_per_source_summary">Number of manga checked at once per source. Higher values speed up large libraries</string>
     <string name="remove_when_marked_as_read">Remove when marked as read</string>
     <string name="allow_deleting_bookmarked_chapters">Allow deleting bookmarked chapters</string>
     <string name="remove_after_read">Remove after read</string>

@@ -33,7 +33,10 @@ import uy.kohesive.injekt.injectLazy
 import yokai.domain.manga.models.MangaCover
 import java.io.File
 import java.net.HttpURLConnection
+import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 class MangaCoverFetcher(
     private val mangaId: Long?,
@@ -147,7 +150,12 @@ class MangaCoverFetcher(
             }
 
             // Fetch from network
-            val response = executeNetworkRequest()
+            val response = executeNetworkRequest(coverFile)
+            if (response.code == HttpURLConnection.HTTP_NOT_MODIFIED && coverFile?.exists() == true && coverFile.length() > 0) {
+                response.close()
+                setRatioAndColorsInScope(mangaId, url, isInLibrary, UniFile.fromFile(coverFile))
+                return fileLoader(coverFile)
+            }
             val responseBody = checkNotNull(response.body) { "Null response source" }
             try {
                 // Read from cover cache after library manga cover updated
@@ -183,9 +191,9 @@ class MangaCoverFetcher(
         }
     }
 
-    private suspend fun executeNetworkRequest(): Response {
+    private suspend fun executeNetworkRequest(coverFile: File?): Response {
         val client = sourceLazy.value?.client ?: callFactoryLazy.value
-        val response = client.newCall(newRequest()).await()
+        val response = client.newCall(newRequest(coverFile)).await()
         if (!response.isSuccessful && response.code != HttpURLConnection.HTTP_NOT_MODIFIED) {
             response.close()
             throw IOException("HTTP ${response.code} ${response.message} (url=$url)")
@@ -193,7 +201,7 @@ class MangaCoverFetcher(
         return response
     }
 
-    private fun newRequest(): Request {
+    private fun newRequest(coverFile: File?): Request {
         val request = Request.Builder().apply {
             url(url!!)
 
@@ -218,10 +226,18 @@ class MangaCoverFetcher(
                 request.cacheControl(CacheControl.FORCE_CACHE)
             }
 
-            forceNetwork -> if (options.diskCachePolicy.writeEnabled) {
-                request.cacheControl(CacheControl.FORCE_NETWORK)
-            } else {
-                request.cacheControl(CACHE_CONTROL_FORCE_NETWORK_NO_CACHE)
+            forceNetwork -> {
+                if (coverFile != null && coverFile.exists() && coverFile.length() > 0) {
+                    val httpDate = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).apply {
+                        timeZone = TimeZone.getTimeZone("GMT")
+                    }.format(Date(coverFile.lastModified()))
+                    request.header("If-Modified-Since", httpDate)
+                }
+                if (options.diskCachePolicy.writeEnabled) {
+                    request.cacheControl(CacheControl.FORCE_NETWORK)
+                } else {
+                    request.cacheControl(CACHE_CONTROL_FORCE_NETWORK_NO_CACHE)
+                }
             }
 
             none -> {

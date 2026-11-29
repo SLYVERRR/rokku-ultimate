@@ -15,7 +15,7 @@ class ZipWriter(val context: Context, file: UniFile) : Closeable {
     private val pfd = file.openFileDescriptor(context, "wt")
     private val archive = Archive.writeNew()
     private val entry = ArchiveEntry.new2(archive)
-    private val buffer = ByteBuffer.allocateDirect(8192)
+    private val buffer = ByteBuffer.allocateDirect(256 * 1024)
 
     init {
         try {

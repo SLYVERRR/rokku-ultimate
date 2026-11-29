@@ -63,7 +63,7 @@ class DownloadJob(val context: Context, workerParams: WorkerParameters) : Corout
         // Keep the worker running when needed
         return try {
             while (active) {
-                delay(100)
+                delay(500)
                 networkCheck = checkConnectivity()
                 active = !isStopped && networkCheck && downloadManager.isRunning
             }
