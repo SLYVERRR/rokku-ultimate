@@ -307,6 +307,6 @@ jobs:
             rokku-x86-${{ env.VERSION_TAG }}.apk
             rokku-x86_64-${{ env.VERSION_TAG }}.apk
           draft: false
-          prerelease: false
+          prerelease: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -11,6 +11,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   sync:
@@ -33,36 +34,117 @@ jobs:
           git remote add upstream https://github.com/rokku-app/rokku.git
           git fetch upstream master --no-tags
 
-      - name: Check for upstream updates
+      - name: Check for upstream Rokku Nightly updates
         id: check_upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          UPSTREAM_HEAD=$(git rev-parse upstream/master)
-          MERGE_BASE=$(git merge-base master upstream/master)
-          echo "Upstream HEAD: $UPSTREAM_HEAD"
-          echo "Merge Base:    $MERGE_BASE"
-          if [ "$UPSTREAM_HEAD" = "$MERGE_BASE" ]; then
-            echo "has_updates=false" >> "$GITHUB_OUTPUT"
-            echo "Already up-to-date with upstream rokku-app/rokku."
+          NIGHTLY_JSON=$(gh api "repos/rokku-app/rokku-nightly/releases?per_page=1" --jq '.[0]')
+          NIGHTLY_TAG=$(printf '%s' "$NIGHTLY_JSON" | jq -r '.tag_name // ""')
+          NIGHTLY_BODY=$(printf '%s' "$NIGHTLY_JSON" | jq -r '.body // ""')
+          NIGHTLY_COMMIT=$(printf '%s' "$NIGHTLY_BODY" | grep -oE 'https://github\.com/rokku-app/rokku/commit/[0-9a-f]{40}' | head -n1 | awk -F/ '{print $NF}')
+
+          echo "Latest upstream Rokku Nightly tag: ${NIGHTLY_TAG:-unknown}"
+          echo "Latest upstream Rokku Nightly commit: ${NIGHTLY_COMMIT:-none}"
+
+          if [ -n "$NIGHTLY_COMMIT" ] && git cat-file -e "${NIGHTLY_COMMIT}^{commit}" 2>/dev/null; then
+            TARGET_COMMIT="$NIGHTLY_COMMIT"
           else
-            echo "has_updates=true" >> "$GITHUB_OUTPUT"
-            echo "New upstream commits detected!"
-            git log --oneline "${MERGE_BASE}..${UPSTREAM_HEAD}"
+            echo "Nightly commit not found in upstream/master; falling back to upstream/master HEAD."
+            TARGET_COMMIT=$(git rev-parse upstream/master)
           fi
 
-      - name: Merge upstream and push
+          echo "Target commit: $TARGET_COMMIT"
+
+          if git merge-base --is-ancestor "$TARGET_COMMIT" master; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            echo "Already up-to-date with Rokku Nightly (${NIGHTLY_TAG:-master} @ ${TARGET_COMMIT:0:9})."
+          else
+            MERGE_BASE=$(git merge-base master "$TARGET_COMMIT")
+            echo "has_updates=true" >> "$GITHUB_OUTPUT"
+            echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
+            echo "nightly_tag=${NIGHTLY_TAG:-upstream}" >> "$GITHUB_OUTPUT"
+            echo "New upstream Rokku Nightly updates detected!"
+            git log --oneline "${MERGE_BASE}..${TARGET_COMMIT}"
+          fi
+
+      - name: Merge upstream, bump changelog, and push
+        id: merge_and_bump
         if: steps.check_upstream.outputs.has_updates == 'true'
         env:
           HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' }}
+          TARGET_COMMIT: ${{ steps.check_upstream.outputs.target_commit }}
+          NIGHTLY_TAG: ${{ steps.check_upstream.outputs.nightly_tag }}
         run: |
           if [ "$HAS_SYNC_PAT" != "true" ]; then
-            echo "::warning::SYNC_PAT secret is not configured. Pushing workflow changes or triggering Build app automatically requires SYNC_PAT."
+            echo "::warning::SYNC_PAT secret is not configured. Pushing workflow changes requires SYNC_PAT."
           fi
 
-          if ! git merge upstream/master -m "chore(upstream): sync latest changes from rokku-app/rokku"; then
-            echo "::error::Merge conflict detected while syncing upstream rokku-app/rokku. Conflicting files:"
-            git diff --name-only --diff-filter=U
-            git merge --abort || true
-            exit 1
+          MERGE_BASE=$(git merge-base master "$TARGET_COMMIT")
+          COMMIT_LIST=$(git log --no-merges --pretty=format:'- %s' "${MERGE_BASE}..${TARGET_COMMIT}")
+
+          if ! git merge "$TARGET_COMMIT" -m "chore(upstream): sync Rokku Nightly (${NIGHTLY_TAG})"; then
+            UNMERGED=$(git diff --name-only --diff-filter=U)
+            if printf '%s\n' "$UNMERGED" | grep -qx 'CHANGELOG.md'; then
+              git checkout --ours CHANGELOG.md
+              git add CHANGELOG.md
+            fi
+            REMAINING=$(git diff --name-only --diff-filter=U)
+            if [ -n "$REMAINING" ]; then
+              echo "::error::Merge conflict detected while syncing Rokku Nightly (${NIGHTLY_TAG}). Conflicting files:"
+              printf '%s\n' "$REMAINING"
+              git merge --abort || true
+              exit 1
+            fi
+            git commit --no-edit
+          fi
+
+          LATEST_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+          LATEST_VER="${LATEST_TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST_VER:-1.10.6}"
+          NEXT_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          echo "next_version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+
+          if ! grep -qE "^## \[${NEXT_VERSION}\]" CHANGELOG.md; then
+            export NEXT_VERSION
+            export TARGET_SHORT="${TARGET_COMMIT:0:9}"
+            export COMMIT_LIST
+            python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          p = Path("CHANGELOG.md")
+          text = p.read_text(encoding="utf-8")
+
+          ver = os.environ["NEXT_VERSION"]
+          nightly_tag = os.environ["NIGHTLY_TAG"]
+          target_short = os.environ["TARGET_SHORT"]
+          commit_list = os.environ.get("COMMIT_LIST", "").strip()
+
+          lines = [
+              f"## [{ver}]",
+              "",
+              "### Changes",
+              f"- Synced upstream Rokku Nightly ({nightly_tag} @ {target_short})",
+          ]
+          if commit_list:
+              lines.append(commit_list)
+          lines.append("")
+          section = "\n".join(lines) + "\n"
+
+          marker = "\n## ["
+          idx = text.find(marker)
+          if idx != -1:
+              new_text = text[: idx + 1] + section + text[idx + 1 :]
+          elif text.startswith("## ["):
+              new_text = section + text
+          else:
+              new_text = text.rstrip("\n") + "\n\n" + section
+
+          p.write_text(new_text, encoding="utf-8")
+          PY
+            git add CHANGELOG.md
+            git commit -m "chore(release): prepare v${NEXT_VERSION} (Rokku Nightly ${NIGHTLY_TAG})"
           fi
 
           if ! git push origin master; then
@@ -71,3 +153,12 @@ jobs:
             fi
             exit 1
           fi
+
+      - name: Trigger Stable APK release build
+        if: steps.check_upstream.outputs.has_updates == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run build_push.yml --ref master \
+            -f version="${{ steps.merge_and_bump.outputs.next_version }}" \
+            -f beta=false

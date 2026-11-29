@@ -8,6 +8,13 @@ The format is simplified version of [Keep a Changelog](https://keepachangelog.co
 - `Fixes` - Bugfixes
 - `Other` - Technical changes/updates
 
+## [1.10.7]
+
+### Changes
+- Synced upstream Rokku Nightly (r7507 @ 7bb0c4410)
+- Updated Gradle to v9.9.3, Android Gradle Plugin to v9.5.3, Compose BOM to v2026.11.01, Material3 to v1.5.0, Lifecycle to v2.11.1, Conscrypt to v2.10.0, Chucker to v4.4.0, and Slovak translations
+- Automated tracking of `rokku-app/rokku-nightly/releases` to merge new upstream nightly updates and publish signed `v1.10.x` Stable releases automatically
+
 ## [1.10.6]
 
 ### Fixes
