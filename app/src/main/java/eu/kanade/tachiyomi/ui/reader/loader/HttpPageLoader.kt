@@ -14,12 +14,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
@@ -43,19 +42,25 @@ class HttpPageLoader(
      */
     private val queue = PriorityBlockingQueue<PriorityPage>()
 
+    private val inFlightPages = ConcurrentHashMap.newKeySet<Int>()
+
     private val preloadSize = preferences.preloadSize().get()
 
     init {
-        scope.launchIO {
-            flow {
+        repeat(ONLINE_PAGE_CONCURRENCY) {
+            scope.launchIO {
                 while (true) {
-                    emit(runInterruptible { queue.take() }.page)
+                    val page = runInterruptible { queue.take() }.page
+                    if (page.status !is Page.State.Queue || !inFlightPages.add(page.index)) {
+                        continue
+                    }
+                    try {
+                        _loadPage(page)
+                    } finally {
+                        inFlightPages.remove(page.index)
+                    }
                 }
             }
-                .filter { it.status is Page.State.Queue }
-                .collect {
-                    _loadPage(it)
-                }
         }
     }
 
@@ -216,5 +221,9 @@ class HttpPageLoader(
                 throw e
             }
         }
+    }
+
+    companion object {
+        private const val ONLINE_PAGE_CONCURRENCY = 3
     }
 }

@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.util.manga
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Process
 import androidx.annotation.ColorInt
@@ -82,27 +83,39 @@ object MangaCoverMetadata {
             ?: UniFile.fromFile(coverCache.getCoverFile(mangaThumbnailUrl, !isInLibrary))
         // if the file exists and the there was still an error then the file is corrupted
         if (file?.exists() == true) {
-            val options = BitmapFactory.Options()
             val hasVibrantColor = if (isInLibrary) vibrantCoverColorMap[mangaId] != null else true
-            if (getColors(mangaId) != null && hasVibrantColor && !force) {
+            val hasColors = getColors(mangaId) != null
+            val hasRatio = !isInLibrary || getRatio(mangaId) != null
+            if (hasColors && hasVibrantColor && hasRatio && !force) {
+                return
+            }
+
+            val options = BitmapFactory.Options()
+            if (hasColors && hasVibrantColor && !force) {
                 options.inJustDecodeBounds = true
             } else {
                 options.inSampleSize = 4
+                options.inPreferredConfig = Bitmap.Config.RGB_565
             }
             val bitmap = try {
-                val stream = file.openInputStream()
-                BitmapFactory.decodeStream(stream, null, options)
+                file.openInputStream().use { stream ->
+                    BitmapFactory.decodeStream(stream, null, options)
+                }
             } catch (_: Throwable) {
                 null
             }
             if (bitmap != null) {
-                val palette = Palette.from(bitmap).generate()
-                if (isInLibrary) {
-                    palette.dominantSwatch?.let { swatch ->
-                        addCoverColor(mangaId, swatch.rgb, swatch.titleTextColor)
+                try {
+                    val palette = Palette.from(bitmap).generate()
+                    if (isInLibrary) {
+                        palette.dominantSwatch?.let { swatch ->
+                            addCoverColor(mangaId, swatch.rgb, swatch.titleTextColor)
+                        }
                     }
+                    palette.getBestColor()?.let { setVibrantColor(mangaId, it) }
+                } finally {
+                    bitmap.recycle()
                 }
-                palette.getBestColor()?.let { setVibrantColor(mangaId, it) }
             }
             if (isInLibrary && !(options.outWidth == -1 || options.outHeight == -1)) {
                 addCoverRatio(mangaId, options.outWidth / options.outHeight.toFloat())

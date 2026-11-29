@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.domain.manga.models.Manga
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.util.lang.toNormalized
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,8 +48,12 @@ class SmartSearchEngine(
 
             val searchResults = try {
                 source.getSearchManga(1, builtQuery, source.getFilterList())
-            } catch (e: Exception) {
-                return@forEachIndexed
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // If the source threw a network/HTTP error, don't hammer it with 4 more
+                // fallback queries for the same manga.
+                return null
             }
 
             // The full-title query (index 0) is specific enough that MIN_SMART_ELIGIBLE_THRESHOLD

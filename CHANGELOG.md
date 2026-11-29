@@ -8,6 +8,27 @@ The format is simplified version of [Keep a Changelog](https://keepachangelog.co
 - `Fixes` - Bugfixes
 - `Other` - Technical changes/updates
 
+## [1.10.8]
+
+### Additions
+- **MEGA UPDATE** — Comprehensive performance, bandwidth, reader, and bulk migration overhaul
+- **Every 6 hours** library update schedule (now the default update interval)
+- Configurable library update concurrency settings (parallel sources & parallel manga per source) and parallel chapters-per-source download setting
+- **Dead-source fast-fail circuit breaker**: automatically skips remaining entries on a source after 3 consecutive source-wide failures (DNS/timeout/5xx/403/429), plus a 45s per-manga update timeout so hung sources never stall updates
+- **One-tap Migrate** button directly on each row of the Library Update Errors screen, with error count in the toolbar and tap-anywhere row selection
+
+### Changes
+- **Massive library-check data reduction** while still checking cover updates: skips redundant full manga detail fetches when no new chapters are found, sends lightweight HTTP `HEAD` + `If-Modified-Since` checks for existing covers (`304 Not Modified` skips re-downloading unchanged covers), and includes outside-release-period smart skipping by default
+- **Much faster chapter downloads**: pipelined `getImageUrl` fetching inside `flatMapMerge`, concurrent chapters per source (default 2), raised parallel page limit (`2 → 6`), parallel source limit (`5 → 8`), OkHttp connection pool (`32`) & dispatcher (`128` total / `16` per host), HTTP cache (`5 MiB → 64 MiB`), and `ZipWriter` buffer (`8 KiB → 256 KiB`)
+- **Faster online reader**: upgraded `HttpPageLoader` from 1 sequential worker to 3 concurrent page workers with in-flight deduplication
+- **Lower RAM, faster startup, smoother scrolling**: moved `MangaCoverMetadata.load()` off the main thread, switched cover palette decode to `RGB_565` (50% less RAM), added `onTrimMemory()` cache flushing, capped Coil memory cache at 20% with scaled decoder threads (3–6 cores), and eliminated hot-path allocations in `App.getPackageName()` and `LibraryGridHolder`
+- **Faster bulk migration**: searches up to 3 manga concurrently with a 30s per-source timeout, stops `SmartSearchEngine` from hammering errored sources with fallback queries, and optimizes chapter/history migration matching from O(N×M) to O(1) hash lookups
+
+### Fixes
+- **Fixed bulk migration graphical glitches & instability**: fixed `ComposeView` height collapse/jumping (`2:3` aspect ratio + `ViewCompositionStrategy`), disabled RecyclerView change animations to stop card ghosting, synchronously reset both cards on recycle, moved chapter DB queries off the main thread with caching, removed the `invalidateOptionsMenu()` scroll storm, fixed `sourceFinished()` running on a background thread, added per-manga error isolation in Migrate All, fixed stale position/index races, and properly cancelled migration & ViewHolder scopes on destroy
+- **Fixed Webtoon reader & cover metadata leaks**: fixed uncancelled `progressFlow` coroutines in `WebtoonPageHolder` and leaked `InputStream`/`Bitmap` instances in `MangaCoverMetadata`
+- **Eliminated O(N²) bottlenecks**: replaced linear lookups in `ChapterSourceSync` and SAF directory scans in `Downloader` with `HashSet`/`HashMap` and single-snapshot checks, and throttled progress notifications to 250ms
+
 ## [1.10.7]
 
 ### Changes

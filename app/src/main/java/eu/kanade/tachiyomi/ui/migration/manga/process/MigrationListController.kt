@@ -16,6 +16,7 @@ import androidx.core.animation.doOnEnd
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.SimpleItemAnimator
 import androidx.vectordrawable.graphics.drawable.VectorDrawableCompat
 import co.touchlab.kermit.Logger
 import eu.kanade.tachiyomi.R
@@ -55,17 +56,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uy.kohesive.injekt.injectLazy
 import yokai.domain.manga.interactor.GetManga
 import yokai.domain.manga.interactor.UpdateManga
 import yokai.i18n.MR
 import yokai.util.lang.getString
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import android.R as AR
@@ -98,13 +103,16 @@ class MigrationListController(bundle: Bundle? = null) :
     var migrationsJob: Job? = null
         private set
     private var migratingManga: MutableList<MigratingManga>? = null
-    private var selectedPosition: Int? = null
+    private val removedMangaIds = ConcurrentHashMap.newKeySet<Long>()
+    private var selectedMangaId: Long? = null
     private var manaulMigrations = 0
 
     override fun createBinding(inflater: LayoutInflater) = MigrationListControllerBinding.inflate(inflater)
     override fun getTitle(): String {
-        val progress = adapter?.items?.count { it.manga.migrationStatus != MigrationStatus.RUNNUNG }
-        return activity?.getString(MR.strings.migration) + " ($progress/${adapter?.itemCount})"
+        val progress = adapter?.items?.count { it.manga.migrationStatus != MigrationStatus.RUNNUNG } ?: 0
+        val total = adapter?.itemCount ?: 0
+        val title = activity?.getString(MR.strings.migration).orEmpty()
+        return "$title ($progress/$total)"
     }
 
     override fun onViewCreated(view: View) {
@@ -127,6 +135,7 @@ class MigrationListController(bundle: Bundle? = null) :
         binding.recycler.adapter = adapter
         binding.recycler.layoutManager = LinearLayoutManager(view.context)
         binding.recycler.setHasFixedSize(true)
+        (binding.recycler.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
         binding.recycler.setOnApplyWindowInsetsListener(RecyclerWindowInsetsListener)
 
         adapter?.updateDataSet(newMigratingManga.map { it.toModal() })
@@ -147,164 +156,183 @@ class MigrationListController(bundle: Bundle? = null) :
         val useSourceWithMost = preferences.useSourceWithMost().get()
 
         val sources = preferences.migrationSources().get().split("/").mapNotNull {
-            val value = it.toLongOrNull() ?: return
+            val value = it.toLongOrNull() ?: return@mapNotNull null
             sourceManager.get(value) as? CatalogueSource
         }
         if (config == null) return
-        for (manga in mangas) {
-            if (migrationsJob?.isCancelled == true) {
-                break
-            }
-            // in case it was removed
-            if (manga.mangaId !in config.mangaIds) {
-                continue
-            }
-            if (!manga.searchResult.initialized && manga.migrationJob.isActive) {
-                val mangaObj = manga.manga()
-
-                if (mangaObj == null) {
-                    manga.searchResult.initialize(null)
-                    continue
-                }
-
-                val mangaSource = manga.mangaSource()
-
-                val result = try {
-                    CoroutineScope(manga.migrationJob).async {
-                        val validSources = if (sources.size == 1) {
-                            sources
-                        } else {
-                            sources.filter { it.id != mangaSource.id }
+        val mangaSemaphore = Semaphore(MIGRATION_MANGA_CONCURRENCY)
+        coroutineScope {
+            mangas.map { manga ->
+                async {
+                    mangaSemaphore.withPermit {
+                        if (migrationsJob?.isCancelled == true || !isActive) {
+                            return@withPermit
                         }
-                        if (useSourceWithMost) {
-                            val sourceSemaphore = Semaphore(3)
-                            val processedSources = AtomicInteger()
+                        // in case it was removed
+                        if (manga.mangaId in removedMangaIds) {
+                            return@withPermit
+                        }
+                        if (!manga.searchResult.initialized && manga.migrationJob.isActive) {
+                            val mangaObj = manga.manga()
 
-                            validSources.map { source ->
-                                async source@{
-                                    sourceSemaphore.withPermit {
-                                        try {
-                                            val searchResult = smartSearchEngine.smartSearch(
-                                                source,
-                                                mangaObj.title,
-                                            )
-
-                                            if (searchResult != null &&
-                                                !(
-                                                    searchResult.url == mangaObj.url &&
-                                                        source.id == mangaObj.source
-                                                    )
-                                            ) {
-                                                val localManga =
-                                                    smartSearchEngine.networkToLocalManga(
-                                                        searchResult,
-                                                        source.id,
-                                                    )
-                                                val update = source.getMangaUpdate(
-                                                    manga = localManga,
-                                                    chapters = emptyList(),
-                                                    fetchDetails = false,
-                                                    fetchChapters = true,
-                                                )
-                                                try {
-                                                    syncChaptersWithSource(
-                                                        update.chapters,
-                                                        localManga,
-                                                        source,
-                                                    )
-                                                } catch (e: Exception) {
-                                                    return@source null
-                                                }
-                                                manga.progress.value =
-                                                    validSources.size to processedSources.incrementAndGet()
-                                                localManga to update.chapters.size
-                                            } else {
-                                                null
-                                            }
-                                        } catch (e: CancellationException) {
-                                            // Ignore cancellations
-                                            throw e
-                                        } catch (e: Exception) {
-                                            null
-                                        }
-                                    }
+                            if (mangaObj == null) {
+                                manga.migrationStatus = MigrationStatus.MANGA_NOT_FOUND
+                                manga.searchResult.initialize(null)
+                                withContext(Dispatchers.Main) {
+                                    adapter?.sourceFinished()
                                 }
-                            }.mapNotNull { it.await() }.maxByOrNull { it.second }?.first
-                        } else {
-                            validSources.forEachIndexed { index, source ->
-                                val searchResult = try {
-                                    val searchResult = smartSearchEngine.smartSearch(
-                                        source,
-                                        mangaObj.title,
-                                    )
+                                return@withPermit
+                            }
 
-                                    if (searchResult != null) {
-                                        val localManga = smartSearchEngine.networkToLocalManga(
-                                            searchResult,
-                                            source.id,
-                                        )
-                                        val chapters: List<SChapter> = try {
-                                            source.getMangaUpdate(
-                                                manga = localManga,
-                                                chapters = emptyList(),
-                                                fetchDetails = false,
-                                                fetchChapters = true,
-                                            ).chapters
-                                        } catch (e: java.lang.Exception) {
-                                            Logger.e(e) { "Something went wrong while trying to retrieve chapter list" }
-                                            emptyList()
-                                        }
-                                        withContext(Dispatchers.IO) {
-                                            syncChaptersWithSource(chapters, localManga, source)
-                                        }
-                                        localManga
+                            val mangaSource = manga.mangaSource()
+
+                            val result = try {
+                                CoroutineScope(manga.migrationJob).async {
+                                    val validSources = if (sources.size == 1) {
+                                        sources
                                     } else {
+                                        sources.filter { it.id != mangaSource.id }
+                                    }
+                                    if (useSourceWithMost) {
+                                        val sourceSemaphore = Semaphore(3)
+                                        val processedSources = AtomicInteger()
+
+                                        validSources.map { source ->
+                                            async source@{
+                                                sourceSemaphore.withPermit {
+                                                    withTimeoutOrNull(PER_SOURCE_SEARCH_TIMEOUT_MS) {
+                                                        try {
+                                                            val searchResult = smartSearchEngine.smartSearch(
+                                                                source,
+                                                                mangaObj.title,
+                                                            )
+
+                                                            if (searchResult != null &&
+                                                                !(
+                                                                    searchResult.url == mangaObj.url &&
+                                                                        source.id == mangaObj.source
+                                                                    )
+                                                            ) {
+                                                                val localManga =
+                                                                    smartSearchEngine.networkToLocalManga(
+                                                                        searchResult,
+                                                                        source.id,
+                                                                    )
+                                                                val update = source.getMangaUpdate(
+                                                                    manga = localManga,
+                                                                    chapters = emptyList(),
+                                                                    fetchDetails = false,
+                                                                    fetchChapters = true,
+                                                                )
+                                                                try {
+                                                                    syncChaptersWithSource(
+                                                                        update.chapters,
+                                                                        localManga,
+                                                                        source,
+                                                                    )
+                                                                } catch (e: Exception) {
+                                                                    return@withTimeoutOrNull null
+                                                                }
+                                                                manga.progress.value =
+                                                                    validSources.size to processedSources.incrementAndGet()
+                                                                localManga to update.chapters.size
+                                                            } else {
+                                                                null
+                                                            }
+                                                        } catch (e: CancellationException) {
+                                                            // Ignore cancellations
+                                                            throw e
+                                                        } catch (e: Exception) {
+                                                            null
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }.mapNotNull { it.await() }.maxByOrNull { it.second }?.first
+                                    } else {
+                                        validSources.forEachIndexed { index, source ->
+                                            val searchResult = withTimeoutOrNull(PER_SOURCE_SEARCH_TIMEOUT_MS) {
+                                                try {
+                                                    val searchResult = smartSearchEngine.smartSearch(
+                                                        source,
+                                                        mangaObj.title,
+                                                    )
+
+                                                    if (searchResult != null) {
+                                                        val localManga = smartSearchEngine.networkToLocalManga(
+                                                            searchResult,
+                                                            source.id,
+                                                        )
+                                                        val chapters: List<SChapter> = try {
+                                                            source.getMangaUpdate(
+                                                                manga = localManga,
+                                                                chapters = emptyList(),
+                                                                fetchDetails = false,
+                                                                fetchChapters = true,
+                                                            ).chapters
+                                                        } catch (e: java.lang.Exception) {
+                                                            Logger.e(e) {
+                                                                "Something went wrong while trying to retrieve chapter list"
+                                                            }
+                                                            emptyList()
+                                                        }
+                                                        withContext(Dispatchers.IO) {
+                                                            syncChaptersWithSource(chapters, localManga, source)
+                                                        }
+                                                        localManga
+                                                    } else {
+                                                        null
+                                                    }
+                                                } catch (e: CancellationException) {
+                                                    // Ignore cancellations
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    null
+                                                }
+                                            }
+
+                                            manga.progress.value = validSources.size to (index + 1)
+
+                                            if (searchResult != null) return@async searchResult
+                                        }
+
                                         null
                                     }
+                                }.await()
+                            } catch (e: CancellationException) {
+                                // Ignore canceled migrations
+                                return@withPermit
+                            }
+
+                            if (result != null && result.thumbnail_url == null) {
+                                try {
+                                    val newManga =
+                                        sourceManager.getOrStub(result.source).getMangaUpdate(
+                                            manga = result,
+                                            chapters = emptyList(),
+                                            fetchDetails = true,
+                                            fetchChapters = false,
+                                        ).manga
+                                    result.copyFrom(newManga)
+
+                                    updateManga.await(result.toMangaUpdate())
                                 } catch (e: CancellationException) {
                                     // Ignore cancellations
                                     throw e
-                                } catch (e: Exception) {
-                                    null
+                                } catch (_: Exception) {
                                 }
-
-                                manga.progress.value = validSources.size to (index + 1)
-
-                                if (searchResult != null) return@async searchResult
                             }
 
-                            null
+                            manga.migrationStatus =
+                                if (result == null) MigrationStatus.MANGA_NOT_FOUND else MigrationStatus.MANGA_FOUND
+                            manga.searchResult.initialize(result?.id)
+                            withContext(Dispatchers.Main) {
+                                adapter?.sourceFinished()
+                            }
                         }
-                    }.await()
-                } catch (e: CancellationException) {
-                    // Ignore canceled migrations
-                    continue
-                }
-
-                if (result != null && result.thumbnail_url == null) {
-                    try {
-                        val newManga =
-                            sourceManager.getOrStub(result.source).getMangaUpdate(
-                                manga = result,
-                                chapters = emptyList(),
-                                fetchDetails = true,
-                                fetchChapters = false,
-                            ).manga
-                        result.copyFrom(newManga)
-
-                        updateManga.await(result.toMangaUpdate())
-                    } catch (e: CancellationException) {
-                        // Ignore cancellations
-                        throw e
-                    } catch (_: Exception) {
                     }
                 }
-
-                manga.migrationStatus =
-                    if (result == null) MigrationStatus.MANGA_NOT_FOUND else MigrationStatus.MANGA_FOUND
-                adapter?.sourceFinished()
-                manga.searchResult.initialize(result?.id)
-            }
+            }.awaitAll()
         }
     }
 
@@ -316,17 +344,34 @@ class MigrationListController(bundle: Bundle? = null) :
         }
     }
 
+    override fun onDestroyView(view: View) {
+        adapter?.destroy()
+        if (isBindingInitialized) {
+            binding.recycler.adapter = null
+        }
+        adapter = null
+        super.onDestroyView(view)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
 
+        migrationsJob?.cancel()
+        migratingManga?.forEach { it.cancel() }
+        coroutineContext[Job]?.cancel()
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
     override fun enableButtons() {
-        activity?.invalidateOptionsMenu()
+        viewScope.launchUI {
+            if (isControllerVisible) {
+                activity?.invalidateOptionsMenu()
+            }
+        }
     }
 
     override fun removeManga(item: MigrationProcessItem) {
+        removedMangaIds.add(item.manga.mangaId)
         val ids = config?.mangaIds?.toMutableList() ?: return
         val index = ids.indexOf(item.manga.mangaId)
         if (index > -1) {
@@ -356,8 +401,9 @@ class MigrationListController(bundle: Bundle? = null) :
         when (item.itemId) {
             R.id.action_search_manually -> {
                 launchUI {
-                    val manga = adapter?.getItem(position)?.manga?.manga() ?: return@launchUI
-                    selectedPosition = position
+                    val processItem = adapter?.getItem(position) ?: return@launchUI
+                    val manga = processItem.manga.manga() ?: return@launchUI
+                    selectedMangaId = processItem.manga.mangaId
                     val sources = preferences.migrationSources().get().split("/").mapNotNull {
                         val value = it.toLongOrNull() ?: return@mapNotNull null
                         sourceManager.get(value) as? CatalogueSource
@@ -388,12 +434,15 @@ class MigrationListController(bundle: Bundle? = null) :
     }
 
     fun useMangaForMigration(manga: Manga, source: Source) {
-        val firstIndex = selectedPosition ?: return
-        val migratingManga = adapter?.getItem(firstIndex) ?: return
-        migratingManga.manga.migrationStatus = MigrationStatus.RUNNUNG
-        adapter?.notifyItemChanged(firstIndex)
+        val targetMangaId = selectedMangaId ?: return
+        val target = migratingManga?.firstOrNull { it.mangaId == targetMangaId } ?: return
+        target.migrationStatus = MigrationStatus.RUNNUNG
+        target.invalidateToChapterStats()
+        adapter?.currentItems?.indexOfFirst { it.manga.mangaId == targetMangaId }
+            ?.takeIf { it >= 0 }
+            ?.let { adapter?.notifyItemChanged(it) }
         launchUI {
-            val result = CoroutineScope(migratingManga.manga.migrationJob).async {
+            val result = CoroutineScope(target.migrationJob).async {
                 val localManga = smartSearchEngine.networkToLocalManga(manga, source.id)
                 try {
                     val update = source.getMangaUpdate(
@@ -419,47 +468,66 @@ class MigrationListController(bundle: Bundle? = null) :
                 }
             }.await()
 
+            val updatedIndex = adapter?.currentItems?.indexOfFirst { it.manga.mangaId == targetMangaId }
+                ?.takeIf { it >= 0 }
             if (result != null) {
-                migratingManga.manga.migrationStatus = MigrationStatus.MANGA_FOUND
-                migratingManga.manga.searchResult.set(result.id)
-                adapter?.notifyItemChanged(firstIndex)
+                target.migrationStatus = MigrationStatus.MANGA_FOUND
+                target.invalidateToChapterStats()
+                target.searchResult.set(result.id)
+                if (updatedIndex != null) adapter?.notifyItemChanged(updatedIndex)
             } else {
-                migratingManga.manga.migrationStatus = MigrationStatus.MANGA_NOT_FOUND
+                target.migrationStatus = MigrationStatus.MANGA_NOT_FOUND
                 activity?.toast(MR.strings.no_chapters_found_for_migration, Toast.LENGTH_LONG)
-                adapter?.notifyItemChanged(firstIndex)
+                if (updatedIndex != null) adapter?.notifyItemChanged(updatedIndex)
             }
+            adapter?.sourceFinished()
         }
     }
 
     fun migrateMangas() {
         launchUI {
-            val dialog = showMigrationProgressDialog()
-            adapter?.performMigrations(false) { current, total ->
-                dialog.setMessage("$current / $total")
+            val dialog = showMigrationProgressDialog() ?: return@launchUI
+            try {
+                adapter?.performMigrations(false) { current, total ->
+                    if (dialog.isShowing) {
+                        dialog.setMessage("$current / $total")
+                    }
+                }
+                // Let the final count actually render before tearing the dialog down - without this,
+                // a single-manga migration (the common case) goes from "0/0" straight to dismissed in
+                // the same coroutine step, so the real count is never visible on screen.
+                delay(300)
+            } finally {
+                if (dialog.isShowing) {
+                    dialog.dismiss()
+                }
             }
-            // Let the final count actually render before tearing the dialog down - without this,
-            // a single-manga migration (the common case) goes from "0/0" straight to dismissed in
-            // the same coroutine step, so the real count is never visible on screen.
-            delay(300)
-            dialog.dismiss()
             navigateOut()
         }
     }
 
     fun copyMangas() {
         launchUI {
-            val dialog = showMigrationProgressDialog()
-            adapter?.performMigrations(true) { current, total ->
-                dialog.setMessage("$current / $total")
+            val dialog = showMigrationProgressDialog() ?: return@launchUI
+            try {
+                adapter?.performMigrations(true) { current, total ->
+                    if (dialog.isShowing) {
+                        dialog.setMessage("$current / $total")
+                    }
+                }
+                delay(300)
+            } finally {
+                if (dialog.isShowing) {
+                    dialog.dismiss()
+                }
             }
-            delay(300)
-            dialog.dismiss()
             navigateOut()
         }
     }
 
-    private fun showMigrationProgressDialog(): androidx.appcompat.app.AlertDialog {
-        return activity!!.materialAlertDialog()
+    private fun showMigrationProgressDialog(): androidx.appcompat.app.AlertDialog? {
+        val currentActivity = activity ?: return null
+        return currentActivity.materialAlertDialog()
             .setTitle(MR.strings.migrating_progress)
             .setMessage("0 / 0")
             .setCancelable(false)
@@ -599,6 +667,7 @@ class MigrationListController(bundle: Bundle? = null) :
                     migrationsJob?.cancel()
                 }
                 ?.setNegativeButton(AR.string.cancel, null)
+                ?.show()
             return false
         }
         return true
@@ -617,6 +686,8 @@ class MigrationListController(bundle: Bundle? = null) :
     companion object {
         const val CONFIG_EXTRA = "config_extra"
         const val TAG = "migration_list"
+        private const val MIGRATION_MANGA_CONCURRENCY = 3
+        private const val PER_SOURCE_SEARCH_TIMEOUT_MS = 30_000L
 
         fun create(config: MigrationProcedureConfig): MigrationListController {
             return MigrationListController(

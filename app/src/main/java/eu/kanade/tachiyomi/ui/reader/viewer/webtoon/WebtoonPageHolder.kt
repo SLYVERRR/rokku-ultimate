@@ -96,13 +96,22 @@ class WebtoonPageHolder(
     }
 
     private fun refreshLayoutParams() {
+        val targetBottomMargin = if (viewer.hasMargins) 15.dpToPx else 0
+        val targetSideMargin = viewer.recycler.sidePaddingPixels
+        val existing = frame.layoutParams as? FrameLayout.LayoutParams
+        if (existing != null &&
+            existing.width == MATCH_PARENT &&
+            existing.height == WRAP_CONTENT &&
+            existing.bottomMargin == targetBottomMargin &&
+            existing.marginStart == targetSideMargin &&
+            existing.marginEnd == targetSideMargin
+        ) {
+            return
+        }
         frame.layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-            if (viewer.hasMargins) {
-                bottomMargin = 15.dpToPx
-            }
-
-            marginEnd = viewer.recycler.sidePaddingPixels
-            marginStart = viewer.recycler.sidePaddingPixels
+            bottomMargin = targetBottomMargin
+            marginEnd = targetSideMargin
+            marginStart = targetSideMargin
         }
     }
 
@@ -132,10 +141,8 @@ class WebtoonPageHolder(
 
                     is Page.State.DownloadImage -> {
                         setDownloading()
-                        scope.launch {
-                            page.progressFlow.collectLatest { value ->
-                                progressIndicator.setProgress(value)
-                            }
+                        page.progressFlow.collectLatest { value ->
+                            progressIndicator.setProgress(value)
                         }
                     }
 

@@ -1,7 +1,7 @@
 package yokai.presentation.libraryUpdateError
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,7 +13,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,9 +47,15 @@ class LibraryUpdateErrorScreen : Screen() {
         val state by screenModel.state.collectAsState()
         val selectedCount = state.selected.size
 
+        val titleText = if (state.items.isNotEmpty()) {
+            "${stringResource(MR.strings.view_errors)} (${state.items.size})"
+        } else {
+            stringResource(MR.strings.view_errors)
+        }
+
         YokaiScaffold(
             onNavigationIconClicked = onBackPress,
-            title = stringResource(MR.strings.view_errors),
+            title = titleText,
             appBarType = AppBarType.SMALL,
             actions = {
                 if (state.items.isNotEmpty()) {
@@ -90,6 +95,13 @@ class LibraryUpdateErrorScreen : Screen() {
                         LibraryUpdateErrorRow(
                             item = item,
                             onToggle = { screenModel.toggleSelection(item, !item.selected) },
+                            onMigrate = {
+                                PreMigrationController.navigateToMigration(
+                                    skipPre = false,
+                                    router = router,
+                                    mangaIds = listOf(item.error.mangaId),
+                                )
+                            },
                         )
                     }
                 }
@@ -134,15 +146,21 @@ class LibraryUpdateErrorScreen : Screen() {
 private fun LibraryUpdateErrorRow(
     item: LibraryUpdateErrorItem,
     onToggle: () -> Unit,
+    onMigrate: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(onClick = onToggle)
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Checkbox(checked = item.selected, onCheckedChange = { onToggle() })
-        Column(modifier = Modifier.padding(start = 8.dp)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 8.dp),
+        ) {
             Text(
                 text = item.error.mangaTitle,
                 style = MaterialTheme.typography.bodyLarge,
@@ -165,6 +183,9 @@ private fun LibraryUpdateErrorRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+        TextButton(onClick = onMigrate) {
+            Text(text = stringResource(MR.strings.migrate))
         }
     }
 }

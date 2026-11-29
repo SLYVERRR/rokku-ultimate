@@ -1,7 +1,9 @@
 package eu.kanade.tachiyomi.ui.migration.manga.process
 
+import android.os.SystemClock
 import android.view.MenuItem
 import androidx.recyclerview.widget.RecyclerView
+import co.touchlab.kermit.Logger
 import eu.davidea.flexibleadapter.FlexibleAdapter
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.database.models.History
@@ -15,8 +17,8 @@ import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceManager
 import eu.kanade.tachiyomi.ui.migration.MigrationFlags
 import eu.kanade.tachiyomi.util.system.launchUI
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -35,7 +37,9 @@ import yokai.domain.manga.models.MangaUpdate
 import yokai.domain.track.interactor.GetTrack
 import yokai.domain.track.interactor.InsertTrack
 import yokai.domain.ui.UiPreferences
+import java.util.Collections
 import java.util.Date
+import java.util.WeakHashMap
 
 class MigrationProcessAdapter(
     val controller: MigrationListController,
@@ -60,9 +64,19 @@ class MigrationProcessAdapter(
 
     // NEW: batch safety (snapshot of items used in Migrate All)
     private var migrationBatch: List<MigrationProcessItem> = emptyList()
+    private val activeHolders = Collections.newSetFromMap(WeakHashMap<MigrationProcessHolder, Boolean>())
+
+    fun registerHolder(holder: MigrationProcessHolder) {
+        activeHolders.add(holder)
+    }
+
+    fun destroy() {
+        activeHolders.toList().forEach { it.destroy() }
+        activeHolders.clear()
+    }
 
     override fun updateDataSet(items: List<MigrationProcessItem>?) {
-        this.items = items ?: emptyList()
+        this.items = items?.toList() ?: emptyList()
         super.updateDataSet(items)
     }
 
@@ -107,26 +121,38 @@ class MigrationProcessAdapter(
         var migratedCount = 0
 
         withContext(Dispatchers.IO) {
-            migrationBatch.forEach { migratingManga ->
+            var lastProgressUpdateMs = 0L
+            migrationBatch.forEachIndexed { index, migratingManga ->
                 val manga = migratingManga.manga
-                if (manga.searchResult.initialized) {
-                    val toMangaObj = manga.searchResult.get()?.let { getManga.awaitById(it) }
-                    val prevManga = manga.manga()
-                    val source = toMangaObj?.let { sourceManager.get(it.source) }
-                    if (toMangaObj != null && prevManga != null && source != null) {
-                        val prevSource = sourceManager.get(prevManga.source)
-                        migrateMangaInternal(
-                            prevSource,
-                            source,
-                            prevManga,
-                            toMangaObj,
-                            !copy,
-                        )
-                        migratedCount++
+                try {
+                    if (manga.searchResult.initialized) {
+                        val toMangaObj = manga.searchResult.get()?.let { getManga.awaitById(it) }
+                        val prevManga = manga.manga()
+                        val source = toMangaObj?.let { sourceManager.get(it.source) }
+                        if (toMangaObj != null && prevManga != null && source != null) {
+                            val prevSource = sourceManager.get(prevManga.source)
+                            migrateMangaInternal(
+                                prevSource,
+                                source,
+                                prevManga,
+                                toMangaObj,
+                                !copy,
+                            )
+                            migratedCount++
+                        }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logger.e(e) { "Failed to migrate manga ${manga.mangaId}" }
                 }
-                withContext(Dispatchers.Main) {
-                    onProgress(migratedCount, total)
+                val now = SystemClock.elapsedRealtime()
+                if (index == total - 1 || now - lastProgressUpdateMs >= 100L) {
+                    lastProgressUpdateMs = now
+                    val countSnapshot = migratedCount
+                    withContext(Dispatchers.Main) {
+                        onProgress(countSnapshot, total)
+                    }
                 }
             }
         }
@@ -135,31 +161,39 @@ class MigrationProcessAdapter(
 
     fun migrateManga(position: Int, copy: Boolean) {
         launchUI {
-            val manga = getItem(position)?.manga ?: return@launchUI
-            val toMangaObj =
-                getManga.awaitById(manga.searchResult.get() ?: return@launchUI)
-                    ?: return@launchUI
-
-            val prevManga = manga.manga() ?: return@launchUI
-            val source = sourceManager.get(toMangaObj.source) ?: return@launchUI
-            val prevSource = sourceManager.get(prevManga.source)
-            migrateMangaInternal(
-                prevSource,
-                source,
-                prevManga,
-                toMangaObj,
-                !copy,
-            )
-            removeManga(position)
+            val item = getItem(position) ?: return@launchUI
+            val manga = item.manga
+            val migrated = withContext(Dispatchers.IO) {
+                val toMangaObj =
+                    getManga.awaitById(manga.searchResult.get() ?: return@withContext false)
+                        ?: return@withContext false
+                val prevManga = manga.manga() ?: return@withContext false
+                val source = sourceManager.get(toMangaObj.source) ?: return@withContext false
+                val prevSource = sourceManager.get(prevManga.source)
+                migrateMangaInternal(
+                    prevSource,
+                    source,
+                    prevManga,
+                    toMangaObj,
+                    !copy,
+                )
+                true
+            }
+            if (migrated) {
+                val currentPos = getGlobalPositionOf(item)
+                if (currentPos != RecyclerView.NO_POSITION) {
+                    removeManga(currentPos)
+                }
+            }
         }
     }
 
     fun removeManga(position: Int) {
         val item = getItem(position) ?: return
         menuItemListener.removeManga(item)
-        item.manga.migrationJob.cancel()
+        item.manga.cancel()
         removeItem(position)
-        items = currentItems
+        items = currentItems.toList()
         sourceFinished()
     }
 
@@ -208,18 +242,26 @@ class MigrationProcessAdapter(
                 val prevMangaChapters = getChapter.awaitAll(prevManga, false)
                 val maxChapterRead =
                     prevMangaChapters.filter { it.read }.maxOfOrNull { it.chapter_number } ?: 0f
+                val prevChaptersByNumber = buildMap(prevMangaChapters.size) {
+                    for (prev in prevMangaChapters) {
+                        if (prev.isRecognizedNumber) {
+                            putIfAbsent(prev.chapter_number, prev)
+                        }
+                    }
+                }
                 val dbChapters = getChapter.awaitAll(manga, false)
                 val prevHistoryList = getHistory.awaitAllByMangaId(prevManga.id!!)
+                val prevHistoryByChapterId = buildMap(prevHistoryList.size) {
+                    for (history in prevHistoryList) {
+                        putIfAbsent(history.chapter_id, history)
+                    }
+                }
                 val historyList = mutableListOf<History>()
                 val chapterUpdates = mutableListOf<ChapterUpdate>()
                 for (chapter in dbChapters) {
                     if (chapter.isRecognizedNumber) {
                         var update: ChapterUpdate? = null
-                        val prevChapter =
-                            prevMangaChapters.find {
-                                it.isRecognizedNumber &&
-                                    it.chapter_number == chapter.chapter_number
-                            }
+                        val prevChapter = prevChaptersByNumber[chapter.chapter_number]
 
                         if (prevChapter != null) {
                             // copy data from prevChapter -> chapter
@@ -229,7 +271,7 @@ class MigrationProcessAdapter(
                                 read = prevChapter.read,
                                 dateFetch = prevChapter.date_fetch,
                             )
-                            prevHistoryList.find { it.chapter_id == prevChapter.id }
+                            prevChapter.id?.let { prevHistoryByChapterId[it] }
                                 ?.let { prevHistory ->
                                     val history = History.create(chapter).apply {
                                         last_read = prevHistory.last_read

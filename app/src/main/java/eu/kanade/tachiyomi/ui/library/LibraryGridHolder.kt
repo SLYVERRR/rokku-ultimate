@@ -38,12 +38,14 @@ import yokai.util.coil.loadManga
 class LibraryGridHolder(
     private val view: View,
     adapter: LibraryCategoryAdapter,
-    compact: Boolean,
+    private val compact: Boolean,
     val fixedSize: Boolean,
 ) : LibraryHolder(view, adapter) {
 
     private val binding = MangaGridItemBinding.bind(view)
     private var coverDisposable: Disposable? = null
+    private val defaultBgColor = itemView.context.getResourceColor(R.attr.background)
+    private val defaultOnBgColor = itemView.context.getResourceColor(R.attr.colorOnBackground)
     init {
         binding.playLayout.setOnClickListener { playButtonClicked() }
         binding.playLayout.setOnLongClickListener { itemView.performLongClick() }
@@ -72,34 +74,34 @@ class LibraryGridHolder(
         setCards(adapter.showOutline, binding.card, binding.unreadDownloadBadge.root)
         binding.playButton.transitionName = "library chapter $bindingAdapterPosition transition"
         binding.constraintLayout.isVisible = item.manga.manga.id != Long.MIN_VALUE
-        binding.title.text = item.manga.manga.title.highlightText(item.filter, color)
+        val highlightedTitle = item.manga.manga.title.highlightText(item.filter, color)
         binding.behindTitle.text = item.manga.manga.title
         val mangaColor = item.manga.manga.dominantCoverColors
-        binding.coverConstraint.backgroundColor =
-            mangaColor?.first ?: itemView.context.getResourceColor(R.attr.background)
-        binding.behindTitle.setTextColor(
-            mangaColor?.second ?: itemView.context.getResourceColor(R.attr.colorOnBackground),
-        )
-        val authorArtist = if (item.manga.manga.author == item.manga.manga.artist ||
-            item.manga.manga.artist.isNullOrBlank()
-        ) {
-            item.manga.manga.author?.trim() ?: ""
+        binding.coverConstraint.backgroundColor = mangaColor?.first ?: defaultBgColor
+        binding.behindTitle.setTextColor(mangaColor?.second ?: defaultOnBgColor)
+        if (compact) {
+            binding.compactTitle.text = highlightedTitle
         } else {
-            listOfNotNull(
-                item.manga.manga.author?.trim()?.takeIf { it.isNotBlank() },
-                item.manga.manga.artist?.trim()?.takeIf { it.isNotBlank() },
-            ).joinToString(", ")
-        }
-        binding.subtitle.text = authorArtist.highlightText(item.filter, color)
+            binding.title.text = highlightedTitle
+            val authorArtist = if (item.manga.manga.author == item.manga.manga.artist ||
+                item.manga.manga.artist.isNullOrBlank()
+            ) {
+                item.manga.manga.author?.trim() ?: ""
+            } else {
+                listOfNotNull(
+                    item.manga.manga.author?.trim()?.takeIf { it.isNotBlank() },
+                    item.manga.manga.artist?.trim()?.takeIf { it.isNotBlank() },
+                ).joinToString(", ")
+            }
+            binding.subtitle.text = authorArtist.highlightText(item.filter, color)
 
-        binding.compactTitle.text = binding.title.text?.toString()?.highlightText(item.filter, color)
-
-        binding.title.post {
-            val hasAuthorInFilter =
-                item.filter.isNotBlank() && authorArtist.contains(item.filter, true)
-            binding.subtitle.isVisible =
-                (binding.title.lineCount <= 1 || hasAuthorInFilter) && authorArtist.isNotBlank()
-            binding.title.maxLines = if (hasAuthorInFilter) 1 else 2
+            binding.title.post {
+                val hasAuthorInFilter =
+                    item.filter.isNotBlank() && authorArtist.contains(item.filter, true)
+                binding.subtitle.isVisible =
+                    (binding.title.lineCount <= 1 || hasAuthorInFilter) && authorArtist.isNotBlank()
+                binding.title.maxLines = if (hasAuthorInFilter) 1 else 2
+            }
         }
 
         setUnreadBadge(binding.unreadDownloadBadge.badgeView, item)
@@ -134,9 +136,10 @@ class LibraryGridHolder(
                 adapter.showOutline -> 1.dpToPx
                 else -> 0
             }
-            arrayOf(card, unreadDownloadBadge.root, title, subtitle).forEach {
-                it.isSelected = isSelected
-            }
+            card.isSelected = isSelected
+            unreadDownloadBadge.root.isSelected = isSelected
+            title.isSelected = isSelected
+            subtitle.isSelected = isSelected
         }
     }
 

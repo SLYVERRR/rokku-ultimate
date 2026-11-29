@@ -30,6 +30,7 @@ import coil3.SingletonImageLoader
 import coil3.disk.DiskCache
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
+import coil3.imageLoader
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowHardware
@@ -148,7 +149,9 @@ open class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.F
 
         setupNotificationChannels()
 
-        MangaCoverMetadata.load()
+        scope.launchIO {
+            MangaCoverMetadata.load()
+        }
         preferences.nightMode().changes()
             .onEach { AppCompatDelegate.setDefaultNightMode(it) }
             .launchIn(scope)
@@ -238,22 +241,44 @@ open class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.F
 
     override fun getPackageName(): String {
         try {
-            // Override the value passed as X-Requested-With in WebView requests
+            // Override the value passed as X-Requested-With in WebView requests.
+            // Only inspect top frames without allocating temporary sets/lowercase strings.
             val stackTrace = Thread.currentThread().stackTrace
-            val isChromiumCall = stackTrace.any { trace ->
-                trace.className.lowercase() in setOf("org.chromium.base.buildinfo", "org.chromium.base.apkinfo") &&
-                    trace.methodName.lowercase() in setOf("getall", "getpackagename", "<init>")
+            val limit = minOf(stackTrace.size, 10)
+            for (i in 0 until limit) {
+                val trace = stackTrace[i]
+                val cls = trace.className
+                if (cls.equals("org.chromium.base.BuildInfo", ignoreCase = true) ||
+                    cls.equals("org.chromium.base.ApkInfo", ignoreCase = true)
+                ) {
+                    val method = trace.methodName
+                    if (method.equals("getAll", ignoreCase = true) ||
+                        method.equals("getPackageName", ignoreCase = true) ||
+                        method.equals("<init>", ignoreCase = true)
+                    ) {
+                        return WebViewUtil.spoofedPackageName(applicationContext)
+                    }
+                }
             }
-
-            if (isChromiumCall) return WebViewUtil.spoofedPackageName(applicationContext)
         } catch (_: Exception) {
         }
 
         return super.getPackageName()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND || level == TRIM_MEMORY_RUNNING_LOW) {
+            runCatching { imageLoader.memoryCache?.clear() }
+            LibraryPresenter.onLowMemory()
+            RecentsPresenter.onLowMemory()
+            SourcePresenter.onLowMemory()
+        }
+    }
+
     override fun onLowMemory() {
         super.onLowMemory()
+        runCatching { imageLoader.memoryCache?.clear() }
         LibraryPresenter.onLowMemory()
         RecentsPresenter.onLowMemory()
         SourcePresenter.onLowMemory()
@@ -323,7 +348,7 @@ open class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.F
 
             memoryCache(
                 MemoryCache.Builder()
-                    .maxSizePercent(context)
+                    .maxSizePercent(context, 0.20)
                     .build(),
             )
             // Without this, Coil falls back to its own default disk cache, which lives under
@@ -346,8 +371,9 @@ open class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.F
                 logger(DebugLogger())
             }
 
+            val decoderThreads = Runtime.getRuntime().availableProcessors().coerceIn(3, 6)
             fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(8))
-            decoderCoroutineContext(Dispatchers.IO.limitedParallelism(3))
+            decoderCoroutineContext(Dispatchers.IO.limitedParallelism(decoderThreads))
         }
             .build()
     }

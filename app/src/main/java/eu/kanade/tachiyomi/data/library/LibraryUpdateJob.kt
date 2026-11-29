@@ -41,6 +41,7 @@ import eu.kanade.tachiyomi.data.preference.PreferencesHelper
 import eu.kanade.tachiyomi.data.track.TrackManager
 import eu.kanade.tachiyomi.domain.manga.models.Manga
 import eu.kanade.tachiyomi.extension.ExtensionUpdateJob
+import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.SourceManager
@@ -65,6 +66,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.BufferOverflow
@@ -78,6 +80,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import okhttp3.Request
@@ -98,8 +101,10 @@ import yokai.domain.track.interactor.InsertTrack
 import yokai.i18n.MR
 import yokai.util.lang.getString
 import java.io.File
+import java.io.IOException
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Collections
@@ -110,6 +115,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Clock
 
 class LibraryUpdateJob(private val context: Context, workerParams: WorkerParameters) :
@@ -593,6 +599,9 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         }
         val sourceSemaphore = Semaphore(perSourceConcurrency)
         val sourceHasDownloads = AtomicBoolean(false)
+        val consecutiveSourceErrors = AtomicInteger(0)
+        val circuitBroken = AtomicBoolean(false)
+        val circuitBreakReason = AtomicReference<String?>(null)
         var processedCount = 0
         while (true) {
             val currentList = mangaToUpdateMap[source].orEmpty()
@@ -602,10 +611,59 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
             coroutineScope {
                 batch.map { manga ->
                     async {
+                        if (circuitBroken.get()) {
+                            notifier.showProgressNotification(
+                                manga.manga,
+                                this@LibraryUpdateJob.count.andIncrement,
+                                mangaToUpdate.size,
+                            )
+                            failedUpdates[manga.manga] =
+                                "Source unresponsive (${circuitBreakReason.get() ?: "repeated failures"})"
+                            return@async
+                        }
                         sourceSemaphore.withPermit {
+                            if (circuitBroken.get()) {
+                                notifier.showProgressNotification(
+                                    manga.manga,
+                                    this@LibraryUpdateJob.count.andIncrement,
+                                    mangaToUpdate.size,
+                                )
+                                failedUpdates[manga.manga] =
+                                    "Source unresponsive (${circuitBreakReason.get() ?: "repeated failures"})"
+                                return@withPermit
+                            }
                             val shouldDownload = manga.manga.shouldDownloadNewChapters(preferences)
-                            if (updateMangaChapters(manga, this@LibraryUpdateJob.count.andIncrement, sourceObj, shouldDownload)) {
-                                sourceHasDownloads.set(true)
+                            val outcome = updateMangaChapters(
+                                manga = manga,
+                                progress = this@LibraryUpdateJob.count.andIncrement,
+                                source = sourceObj,
+                                shouldDownload = shouldDownload,
+                            )
+                            when (outcome) {
+                                UpdateOutcome.SUCCESS_WITH_DOWNLOADS -> {
+                                    consecutiveSourceErrors.set(0)
+                                    sourceHasDownloads.set(true)
+                                }
+
+                                UpdateOutcome.SUCCESS -> {
+                                    consecutiveSourceErrors.set(0)
+                                }
+
+                                UpdateOutcome.MANGA_ERROR -> {
+                                    // Per-manga error (e.g. 404/410) doesn't mean the source is down
+                                }
+
+                                is UpdateOutcome.SourceError -> {
+                                    if (consecutiveSourceErrors.incrementAndGet() >= SOURCE_FAILURE_CIRCUIT_BREAKER_THRESHOLD) {
+                                        circuitBreakReason.compareAndSet(null, outcome.reason)
+                                        if (circuitBroken.compareAndSet(false, true)) {
+                                            Logger.w {
+                                                "Circuit breaker tripped for ${sourceObj.name} after " +
+                                                    "$SOURCE_FAILURE_CIRCUIT_BREAKER_THRESHOLD consecutive failures: ${outcome.reason}"
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -616,12 +674,27 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         return sourceHasDownloads.get()
     }
 
+    private sealed class UpdateOutcome {
+        data object SUCCESS : UpdateOutcome()
+        data object SUCCESS_WITH_DOWNLOADS : UpdateOutcome()
+        data object MANGA_ERROR : UpdateOutcome()
+        data class SourceError(val reason: String?) : UpdateOutcome()
+    }
+
+    private fun isSourceWideFailure(error: Throwable): Boolean {
+        return when (error) {
+            is HttpException -> error.code in 500..599 || error.code == 403 || error.code == 429
+            is IOException -> true
+            else -> false
+        }
+    }
+
     private suspend fun updateMangaChapters(
         manga: LibraryManga,
         progress: Int,
         source: CatalogueSource,
         shouldDownload: Boolean,
-    ): Boolean = coroutineScope {
+    ): UpdateOutcome = coroutineScope {
         try {
             var hasDownloads = false
             ensureActive()
@@ -632,12 +705,18 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
             // entry during chapter checks. Sources that bundle details with chapters still
             // return them in mangaUpdate.manga; otherwise details/covers are only fetched when
             // new chapters arrive or the manga was never initialized.
-            val mangaUpdate = source.getMangaUpdate(
-                manga = manga.manga.copy(),
-                chapters = emptyList(),
-                fetchDetails = alreadyFetchedDetails,
-                fetchChapters = true,
-            )
+            val mangaUpdate = try {
+                withTimeout(PER_MANGA_UPDATE_TIMEOUT_MS) {
+                    source.getMangaUpdate(
+                        manga = manga.manga.copy(),
+                        chapters = emptyList(),
+                        fetchDetails = alreadyFetchedDetails,
+                        fetchChapters = true,
+                    )
+                }
+            } catch (_: TimeoutCancellationException) {
+                throw SocketTimeoutException("Timed out updating ${manga.manga.title}")
+            }
             // Applied before chapters are synced, matching Mihon's UpdateMangaFromRemote
             // (awaitUpdateFromSource runs before syncChaptersWithSource). Some sources return
             // updated manga details in the same response as chapters (e.g. when both are
@@ -714,13 +793,22 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                 }
             }
 
-            return@coroutineScope hasDownloads
+            return@coroutineScope if (hasDownloads) {
+                UpdateOutcome.SUCCESS_WITH_DOWNLOADS
+            } else {
+                UpdateOutcome.SUCCESS
+            }
         } catch (e: Exception) {
             if (e !is CancellationException) {
                 failedUpdates[manga.manga] = e.message
                 Logger.e { "Failed updating: ${manga.manga.title}: $e" }
+                return@coroutineScope if (isSourceWideFailure(e)) {
+                    UpdateOutcome.SourceError(e.message)
+                } else {
+                    UpdateOutcome.MANGA_ERROR
+                }
             }
-            return@coroutineScope false
+            return@coroutineScope UpdateOutcome.MANGA_ERROR
         }
     }
 
@@ -938,6 +1026,8 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         private const val ERROR_LOG_HELP_URL = "https://rokku-app.github.io/docs/guides/troubleshooting/"
 
         private const val MANGA_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 60
+        private const val SOURCE_FAILURE_CIRCUIT_BREAKER_THRESHOLD = 3
+        private const val PER_MANGA_UPDATE_TIMEOUT_MS = 45_000L
 
         /**
          * Key for category to update.
