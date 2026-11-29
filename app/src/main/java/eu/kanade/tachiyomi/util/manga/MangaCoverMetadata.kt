@@ -85,7 +85,7 @@ object MangaCoverMetadata {
         if (file?.exists() == true) {
             val hasVibrantColor = if (isInLibrary) vibrantCoverColorMap[mangaId] != null else true
             val hasColors = getColors(mangaId) != null
-            val hasRatio = !isInLibrary || getRatio(mangaId) != null
+            val hasRatio = !isInLibrary || coverRatioMap[mangaId] != null
             if (hasColors && hasVibrantColor && hasRatio && !force) {
                 return
             }
