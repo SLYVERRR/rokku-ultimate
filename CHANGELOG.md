@@ -8,6 +8,53 @@ The format is simplified version of [Keep a Changelog](https://keepachangelog.co
 - `Fixes` - Bugfixes
 - `Other` - Technical changes/updates
 
+## [1.10.9]
+
+### Changes
+- Synced upstream Rokku Nightly (r7550 @ ae6e93df6)
+- chore(logging): ignore more extension search and site errors in Crashlytics
+- fix(tracking): send Komga requests through its extension
+- fix(tracking): rate limit Kitsu requests
+- fix(history): keep reading history when a source changes chapter urls
+- fix(library): pass stored chapters to extensions in source order
+- fix(tracking): stop sending the same chapter progress twice
+- fix(extensions): parse private extensions only once when loading
+- fix(extensions): repair repo URLs saved by older Mihon backup restores
+- chore(deps): update plugin kotlinter to v5.7.1 (#266)
+- chore(deps): update taiki-e/install-action digest to 428aa4f (#265)
+- feat(logs): save a copy of exported crash logs in the logs folder
+- feat(extensions): gate content warnings and apply changes live
+- chore(deps): switch quickjs-android to the maintained fork
+- fix(library): apply repeated library searches
+- fix(library): avoid crash when closing search after opening an entry
+- fix(backup): keep extension repos compatible with Mihon's store backups
+- fix: Sync data from flow properly
+- fix: Fix another lateinit crashes
+- fix: Fix crashes caused by lateinit
+- chore(desp): Update AGP to v8.13.2
+- chore(deps): update taiki-e/install-action digest to bf144ce (#263)
+- fix(reader): delete read duplicate chapters along with remove after read
+- fix(settings): tighten main settings rows so the list fits without scrolling
+- fix(downloads): keep a stable folder for sources implementing Source
+- fix(reader): open the entry when leaving a reader opened on its own
+- fix(webview): match Chrome's cookies, client hints and user agent
+- perf(library): write chapter sync manga fields in one update
+- perf(chapters): use hash lookups when syncing chapters with source
+- fix(library): close the cover stream and recycle its bitmap
+- fix(splash): use the nightly color for the nightly launch logo
+- perf(backup): reuse restored chapters when computing fetch interval
+- fix(deps): update dependency androidx.biometric:biometric to v1.4.0 (#260)
+- fix(deps): update dependency androidx.compose:compose-bom to v2026.12.00 (#261)
+- chore(deps): update taiki-e/install-action digest to 81d248b (#262)
+- feat(discord): add Discord Rich Presence via the Discord Social SDK (#207)
+- docs(changelog): drop internal crashlytics entry
+- chore(logging): stop reporting more extension and network non-fatals
+- fix(manga): clear description selection before disabling it
+- fix(reader): recycle page loaders replaced or left by failed loads
+- fix(deps): update dependency io.mockk:mockk to v1.14.13 (#259)
+- chore(deps): update github actions (#258)
+- fix(ui): avoid stutter when flinging lists at high refresh rates
+
 ## [1.10.8]
 
 ### Additions
