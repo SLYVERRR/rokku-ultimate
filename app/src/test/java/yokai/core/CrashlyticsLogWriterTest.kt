@@ -315,6 +315,65 @@ class CrashlyticsLogWriterTest {
     }
 
     @Test
+    fun `extension, cronet and brotli failures seen in the December batch are ignored`() {
+        ignored(Exception("Chapter list is incomplete")) shouldBe true
+        ignored(IOException("No pages found, open the chapter in WebView")) shouldBe true
+        ignored(IOException("java.lang.Exception: CSRF token not found", Exception("CSRF token not found"))) shouldBe true
+        ignored(IOException("The site refused the last request, try again in a few minutes")) shouldBe true
+        ignored(SecurityException("まず、WebViewでログインしてください")) shouldBe true
+        ignored(Exception("没有更多结果了")) shouldBe true
+        ignored(IOException("Error HTTP 404")) shouldBe true
+        ignored(IOException("Error HTTP 404 on cover")) shouldBe false
+        ignored(
+            IOException(
+                "Exception in CronetUrlRequest: net::ERR_CONNECTION_RESET, ErrorCode=8, InternalErrorCode=-101, Retryable=true",
+            ),
+        ) shouldBe true
+        ignored(IOException("Exception in CronetUrlRequest")) shouldBe false
+        ignored(IOException("Brotli stream decoding failed", BrotliRuntimeException("symbol + repeatDelta > numSymbols"))) shouldBe true
+        ignored(IOException("Brotli stream decoding failed")) shouldBe false
+    }
+
+    @Test
+    fun `extension webview prompts and parser failures are ignored`() {
+        ignored(IOException("Open the chapter in WebView to pass the site's check")) shouldBe true
+        ignored(IllegalStateException("Solve captcha in WebView and retry")) shouldBe true
+        ignored(IOException("Inicia sesión en WebView para leer este capítulo")) shouldBe true
+        ignored(
+            IOException(
+                "Atualize o Android System WebView para ler este site",
+                UnsupportedOperationException("CUSTOM_REQUEST_HEADERS is not supported on this WebView (requires Chromium 142+)"),
+            ),
+        ) shouldBe true
+        ignored(IllegalStateException("ToonDex buildId not found")) shouldBe true
+        ignored(Exception("Image src not found at https://example.com/manga/x/chapter-1/?style=list")) shouldBe true
+        ignored(Exception("Image src not found")) shouldBe false
+    }
+
+    @Test
+    fun `extension search and site state failures are ignored`() {
+        ignored(Exception("No category \"uncensored\" was found")) shouldBe true
+        ignored(Exception("No category was found")) shouldBe false
+        ignored(Exception("Unknown query: \"female:lolicon\"")) shouldBe true
+        ignored(Exception("Unknown query")) shouldBe false
+        ignored(
+            SerializationException(
+                "Unexpected JSON token at offset 0: Expected start of the object '{', but had 'U' instead at path: \$\n" +
+                    "JSON input: Under maintenance!",
+            ),
+        ) shouldBe true
+        ignored(
+            Exception("URL серии изменился. Перенесите/мигрируйте с HentaiLib на HentaiLib, чтобы список глав обновился."),
+        ) shouldBe true
+        ignored(Exception("Couldn't read the site's key, try again later")) shouldBe true
+        ignored(IllegalStateException("Failed to find payload seeds")) shouldBe true
+        ignored(IOException("No se encontró la lista de páginas")) shouldBe true
+        ignored(HttpException(419)) shouldBe true
+    }
+
+    private class BrotliRuntimeException(message: String) : RuntimeException(message)
+
+    @Test
     fun `real bugs are still reported`() {
         ignored(IOException("write failed: ENOSPC (No space left on device)")) shouldBe false
         ignored(IllegalStateException("ViewModel was cleared")) shouldBe false

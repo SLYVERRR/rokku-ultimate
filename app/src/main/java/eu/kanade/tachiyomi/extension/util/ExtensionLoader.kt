@@ -135,7 +135,10 @@ internal object ExtensionLoader {
             }
             ?.filter { isPackageAnExtension(it) }
             ?.map { ExtensionInfo(packageInfo = it, isShared = false) }
-            ?: emptySequence()
+            // Materialized once: the lookup below would otherwise parse every private APK again
+            // for each installed extension
+            ?.toList()
+            .orEmpty()
 
         return (sharedExtPkgs + privateExtPkgs)
             // Remove duplicates. Shared takes priority than private by default
@@ -165,12 +168,19 @@ internal object ExtensionLoader {
         }
     }
 
-    suspend fun loadExtensionAsync(context: Context): List<LoadResult> {
+    /**
+     * @param alreadyLoaded Extensions loaded by an earlier call. One whose apk is unchanged and which
+     * still passes every check is returned as is, so its sources and update status are kept.
+     */
+    suspend fun loadExtensionAsync(
+        context: Context,
+        alreadyLoaded: Map<String, Extension.Installed> = emptyMap(),
+    ): List<LoadResult> {
         val extPkgs = getExtensionsPackages(context)
         // Load each extension concurrently and wait for completion
         return withIOContext {
             val deferred = extPkgs.map {
-                async { loadExtension(context, it) }
+                async { loadExtension(context, it, alreadyLoaded[it.packageInfo.packageName]) }
             }
             deferred.awaitAll()
         }
@@ -280,7 +290,11 @@ internal object ExtensionLoader {
      * @param context The application context.
      * @param extensionInfo The extension to load.
      */
-    private suspend fun loadExtension(context: Context, extensionInfo: ExtensionInfo): LoadResult {
+    private suspend fun loadExtension(
+        context: Context,
+        extensionInfo: ExtensionInfo,
+        alreadyLoaded: Extension.Installed? = null,
+    ): LoadResult {
         val pkgManager = context.packageManager
         val pkgInfo = extensionInfo.packageInfo
         val appInfo = pkgInfo.applicationInfo!!
@@ -334,13 +348,23 @@ internal object ExtensionLoader {
             metaData.getInt(METADATA_NSFW) == 1 -> ContentWarning.NSFW
             else -> ContentWarning.SAFE
         }
-        if (warning.name !in preferences.enabledContentWarnings().get()) {
+        if (preferences.applyContentWarningsToInstalled().get() &&
+            warning.name !in preferences.enabledContentWarnings().get()
+        ) {
             Logger.w { "Extension $pkgName not allowed ($warning)" }
             return LoadResult.Error
         }
 
         val hasReadme = metaData.getInt(METADATA_HAS_README, 0) == 1
         val hasChangelog = metaData.getInt(METADATA_HAS_CHANGELOG, 0) == 1
+
+        // Everything above is cheap to check again, everything below isn't
+        if (alreadyLoaded != null &&
+            alreadyLoaded.versionCode == versionCode &&
+            alreadyLoaded.isShared == extensionInfo.isShared
+        ) {
+            return LoadResult.Success(alreadyLoaded)
+        }
 
         val classLoader = try {
             ChildFirstPathClassLoader(appInfo.sourceDir, null, context.classLoader)

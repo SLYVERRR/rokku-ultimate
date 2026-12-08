@@ -709,7 +709,7 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                 withTimeout(PER_MANGA_UPDATE_TIMEOUT_MS) {
                     source.getMangaUpdate(
                         manga = manga.manga.copy(),
-                        chapters = emptyList(),
+                        chapters = getChapter.awaitAll(manga.manga.id!!, false).sortedBy { it.source_order },
                         fetchDetails = alreadyFetchedDetails,
                         fetchChapters = true,
                     )

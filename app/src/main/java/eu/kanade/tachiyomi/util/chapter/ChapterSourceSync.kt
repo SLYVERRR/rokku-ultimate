@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.util.chapter
 
 import co.touchlab.kermit.Logger
 import eu.kanade.tachiyomi.data.database.models.Chapter
+import eu.kanade.tachiyomi.data.database.models.History
 import eu.kanade.tachiyomi.data.database.models.copyFrom
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.domain.manga.models.Manga
@@ -21,6 +22,8 @@ import yokai.domain.chapter.interactor.InsertChapter
 import yokai.domain.chapter.interactor.UpdateChapter
 import yokai.domain.chapter.models.ChapterUpdate
 import yokai.domain.chapter.services.ChapterRecognition
+import yokai.domain.history.interactor.GetHistory
+import yokai.domain.history.interactor.UpsertHistory
 import yokai.domain.library.LibraryPreferences
 import yokai.domain.manga.interactor.GetExcludedScanlators
 import yokai.domain.manga.interactor.UpdateManga
@@ -52,6 +55,8 @@ suspend fun syncChaptersWithSource(
     handler: DatabaseHandler = Injekt.get(),
     libraryPreferences: LibraryPreferences = Injekt.get(),
     getExcludedScanlators: GetExcludedScanlators = Injekt.get(),
+    getHistory: GetHistory = Injekt.get(),
+    upsertHistory: UpsertHistory = Injekt.get(),
 ): Pair<List<Chapter>, List<Chapter>> {
     if (rawSourceChapters.isEmpty()) {
         throw Exception("No chapters found")
@@ -83,18 +88,12 @@ suspend fun syncChaptersWithSource(
         .flatMap { (_, chapters) ->
             chapters.drop(1)
         }
-    val sourceChapterUrls = sourceChapters.mapTo(HashSet(sourceChapters.size)) { it.url }
-    val notInSource = dbChapters.filterNot { dbChapter ->
-        dbChapter.url in sourceChapterUrls
-    }
+    val sourceUrls = sourceChapters.mapTo(HashSet()) { it.url }
+    val notInSource = dbChapters.filterNot { it.url in sourceUrls }
     val toDelete = duplicates + notInSource
 
-    val dbChaptersByUrl = HashMap<String, Chapter>(dbChapters.size)
-    for (dbChapter in dbChapters) {
-        dbChaptersByUrl.putIfAbsent(dbChapter.url, dbChapter)
-    }
-
-    val managedUrls = HashSet<String>(sourceChapters.size)
+    val managedUrls = HashSet<String>()
+    val dbChaptersByUrl = dbChapters.distinctBy { it.url }.associateBy { it.url }
 
     for (sourceChapter in sourceChapters) {
         val chapter = sourceChapter
@@ -199,6 +198,31 @@ suspend fun syncChaptersWithSource(
         chapter
     }
 
+    val filteredScanlators = manga.id?.let { getExcludedScanlators.await(it) }.orEmpty()
+
+    // A first fetch lists the back catalogue, and chapters coming back under a deleted number were out already
+    val foundRelease = dbChapters.isNotEmpty() &&
+        toAdd.any { chapter ->
+            chapter.scanlator !in filteredScanlators &&
+                !(chapter.isRecognizedNumber && chapter.chapter_number in deletedChapterNumbers)
+        }
+
+    // Set this manga as updated since chapters were changed
+    // Note that last_update actually represents last time the chapter list changed at all
+    // Those changes already checked beforehand, so we can proceed to updating the manga
+    manga.last_update = Date().time
+    val knownChapters = chaptersAfterSync(dbChapters, toDelete, toChange, updatedToAdd, filteredScanlators)
+    val fetchInterval = computeFetchInterval(manga, getChapter, foundRelease, knownChapters = knownChapters)
+
+    // Deleting a chapter also deletes its history, so a source re-releasing chapters under new urls
+    // would otherwise drop the manga from history
+    val deletedHistory = if (toDelete.isNotEmpty() && manga.id != null) {
+        val deletedIds = toDelete.mapNotNull { it.id }.toSet()
+        getHistory.awaitAllByMangaId(manga.id!!).filter { it.chapter_id in deletedIds }
+    } else {
+        emptyList()
+    }
+
     handler.await(inTransaction = true) {
         if (toDelete.isNotEmpty()) {
             val idsToDelete = toDelete.mapNotNull { it.id }
@@ -209,26 +233,27 @@ suspend fun syncChaptersWithSource(
             updatedToAdd = insertChapter.awaitBulk(updatedToAdd)
         }
 
+        if (deletedHistory.isNotEmpty()) {
+            upsertHistory.awaitBulk(transferHistory(deletedHistory, toDelete, updatedToAdd))
+        }
+
         if (toChange.isNotEmpty()) {
             updateChapter.awaitAll(toChange)
         }
 
-        // Set this manga as updated since chapters were changed
-        // Note that last_update actually represents last time the chapter list changed at all
-        // Those changes already checked beforehand, so we can proceed to updating the manga
-        manga.last_update = Date().time
-        updateManga.await(MangaUpdate(manga.id!!, lastUpdate = manga.last_update))
+        updateManga.await(
+            MangaUpdate(
+                manga.id!!,
+                lastUpdate = manga.last_update,
+                fetchInterval = fetchInterval?.first,
+                nextUpdate = fetchInterval?.second,
+            ),
+        )
     }
-
-    val filteredScanlators = manga.id?.let { getExcludedScanlators.await(it) }.orEmpty()
-
-    // A first fetch lists the back catalogue, and chapters coming back under a deleted number were out already
-    val foundRelease = dbChapters.isNotEmpty() &&
-        toAdd.any { chapter ->
-            chapter.scanlator !in filteredScanlators &&
-                !(chapter.isRecognizedNumber && chapter.chapter_number in deletedChapterNumbers)
-        }
-    updateFetchInterval(manga, updateManga, getChapter, foundRelease)
+    fetchInterval?.let { (interval, nextUpdate) ->
+        manga.fetch_interval = interval
+        manga.next_update = nextUpdate
+    }
 
     return Pair(
         updatedToAdd.filterNot {
@@ -239,11 +264,35 @@ suspend fun syncChaptersWithSource(
 }
 
 /**
+ * Moves the history of [deleted] chapters to the [added] chapters that replace them: same number,
+ * preferring the same scanlator. Each history entry moves at most once.
+ */
+internal fun transferHistory(history: List<History>, deleted: List<Chapter>, added: List<Chapter>): List<History> {
+    val deletedById = deleted.associateBy { it.id }
+    val remaining = history.mapNotNull { entry -> deletedById[entry.chapter_id]?.let { it to entry } }.toMutableList()
+    return added.mapNotNull { chapter ->
+        val newId = chapter.id ?: return@mapNotNull null
+        if (!chapter.isRecognizedNumber) return@mapNotNull null
+        val sameNumber = remaining.filter { (old, _) -> old.chapter_number == chapter.chapter_number }
+        val match = sameNumber.firstOrNull { (old, _) -> old.scanlator == chapter.scanlator }
+            ?: sameNumber.firstOrNull()
+            ?: return@mapNotNull null
+        remaining.remove(match)
+        History.create().apply {
+            chapter_id = newId
+            last_read = match.second.last_read
+            time_read = match.second.time_read
+        }
+    }
+}
+
+/**
  * Works out when [manga] is next expected to release and stores it. A failure here must never
  * break the chapter sync, so it is only logged.
  *
  * @param restoredNextUpdate a next update from a backup, kept when it is still ahead since it was
  * worked out with the chapters the backup came from.
+ * @param knownChapters the manga's chapters, when the caller already has them.
  */
 suspend fun updateFetchInterval(
     manga: Manga,
@@ -251,16 +300,42 @@ suspend fun updateFetchInterval(
     getChapter: GetChapter,
     foundRelease: Boolean,
     restoredNextUpdate: Long = 0,
+    knownChapters: List<Chapter>? = null,
 ) {
     val mangaId = manga.id ?: return
+    val (interval, nextUpdate) =
+        computeFetchInterval(manga, getChapter, foundRelease, restoredNextUpdate, knownChapters) ?: return
     try {
+        updateManga.await(MangaUpdate(mangaId, fetchInterval = interval, nextUpdate = nextUpdate))
+        manga.fetch_interval = interval
+        manga.next_update = nextUpdate
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Logger.w(e) { "Failed to update the fetch interval of ${manga.title}" }
+    }
+}
+
+/**
+ * The fetch interval and next update for [manga], or null when they would not change or could
+ * not be worked out. A failure is only logged, since it must never break the chapter sync.
+ */
+private suspend fun computeFetchInterval(
+    manga: Manga,
+    getChapter: GetChapter,
+    foundRelease: Boolean,
+    restoredNextUpdate: Long = 0,
+    knownChapters: List<Chapter>? = null,
+): Pair<Int, Long>? {
+    manga.id ?: return null
+    return try {
         val timeZone = TimeZone.currentSystemDefault()
         val now = Clock.System.now()
         // A custom interval doesn't depend on the chapters
         val chapters = if (manga.fetch_interval < 0) {
             emptyList()
         } else {
-            getChapter.awaitAll(manga).map {
+            (knownChapters ?: getChapter.awaitAll(manga)).map {
                 ChapterReleaseDate(
                     dateUpload = it.date_upload.takeIf { upload -> upload > 0 }?.let(Instant::fromEpochMilliseconds),
                     dateFetch = Instant.fromEpochMilliseconds(it.date_fetch),
@@ -278,17 +353,37 @@ suspend fun updateFetchInterval(
             window = window,
             foundRelease = foundRelease,
         )
-        manga.fetch_interval = result.fetchInterval
-        manga.next_update = restoredNextUpdate.takeIf { it >= window.start.toEpochMilliseconds() }
+        val nextUpdate = restoredNextUpdate.takeIf { it >= window.start.toEpochMilliseconds() }
             ?: result.nextUpdate.toEpochMilliseconds()
-        updateManga.await(
-            MangaUpdate(mangaId, fetchInterval = manga.fetch_interval, nextUpdate = manga.next_update),
-        )
+        // Every write makes the library reload, so skip the ones that change nothing
+        (result.fetchInterval to nextUpdate).takeUnless {
+            result.fetchInterval == manga.fetch_interval && nextUpdate == manga.next_update
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Logger.w(e) { "Failed to update the fetch interval of ${manga.title}" }
+        Logger.w(e) { "Failed to work out the fetch interval of ${manga.title}" }
+        null
     }
+}
+
+/**
+ * The chapters [GetChapter.awaitAll] would return once a sync is written, so the fetch interval can be
+ * worked out without reading them back.
+ */
+internal fun chaptersAfterSync(
+    dbChapters: List<Chapter>,
+    deleted: List<Chapter>,
+    changed: List<ChapterUpdate>,
+    added: List<Chapter>,
+    excludedScanlators: Set<String>,
+): List<Chapter> {
+    val deletedIds = deleted.mapNotNullTo(HashSet()) { it.id }
+    val newUploadDates = changed.mapNotNull { update -> update.dateUpload?.let { update.id to it } }.toMap()
+    val kept = dbChapters.filter { it.id !in deletedIds }.map { chapter ->
+        newUploadDates[chapter.id]?.let { date -> chapter.copy().apply { date_upload = date } } ?: chapter
+    }
+    return (kept + added).filter { it.scanlator !in excludedScanlators }
 }
 
 // checks if the chapter in db needs updated

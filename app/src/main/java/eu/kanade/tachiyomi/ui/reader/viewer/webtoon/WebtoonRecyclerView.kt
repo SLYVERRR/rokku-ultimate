@@ -13,6 +13,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.animation.DecelerateInterpolator
 import androidx.recyclerview.widget.RecyclerView
 import eu.kanade.tachiyomi.ui.reader.viewer.GestureDetectorWithLongTap
+import eu.kanade.tachiyomi.widget.useDecayFling
 import kotlin.math.abs
 
 /**
@@ -83,6 +84,10 @@ open class WebtoonRecyclerView @JvmOverloads constructor(
 
     private var isManuallyScrolling = false
     private var tapDuringManualScroll = false
+
+    init {
+        useDecayFling()
+    }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         halfWidth = MeasureSpec.getSize(widthSpec) / 2
