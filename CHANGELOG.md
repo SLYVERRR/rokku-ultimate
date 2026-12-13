@@ -8,6 +8,22 @@ The format is simplified version of [Keep a Changelog](https://keepachangelog.co
 - `Fixes` - Bugfixes
 - `Other` - Technical changes/updates
 
+## [1.10.10]
+
+### Changes
+- Synced upstream Rokku Nightly (r7562 @ 1f0b333aa)
+- fix(deps): update dependency io.coil-kt.coil3:coil-bom to v3.7.0 (#267)
+- fix(deps): update dependency com.google.firebase:firebase-bom to v35.3.0 (#271)
+- chore(deps): update gradle to v9.9.4 (#272)
+- fix(deps): update dependency co.touchlab:kermit to v2.2.1 (#269)
+- chore(deps): update github actions (#268)
+- fix(l10n): restore Discord summaries and Spanish plural forms
+- chore(l10n): update Portuguese (Brazil) translation
+- chore(l10n): update Spanish translation
+- chore(l10n): update Portuguese (Brazil) translation
+- chore(l10n): update Spanish translation
+- chore(l10n): update English translation
+
 ## [1.10.9]
 
 ### Changes
