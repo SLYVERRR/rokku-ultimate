@@ -8,6 +8,17 @@ The format is simplified version of [Keep a Changelog](https://keepachangelog.co
 - `Fixes` - Bugfixes
 - `Other` - Technical changes/updates
 
+## [1.10.10]
+
+### Additions
+- Added Tsumiru-style **Suggestions** horizontal carousel with "See all" and `<` / `>` scroll controls on manga details
+- Added multi-provider community suggestions powered by AniList, MangaUpdates (Community & Similar), MyAnimeList (Jikan v4), and MangaDex (SimilarManga) with 24h disk caching and full "See all" grid screen
+- Added "Show suggestions" toggle in Browse settings (enabled by default)
+
+### Changes
+- Synced upstream Rokku Nightly (r7614 @ 27d09549e), including TachiyomiX 1.7 source API, streaming backup create/restore, downgrade-tolerant database driver, experimental WebGPU renderer, and upstream auto-scroll improvements
+- Preserved all Rokku Ultimate customizations (Cloud Sync via WebDAV/SyncYomi/Google Drive, SQLite performance pragmas & indexes, parallel library updates with smart cover HEAD checks & circuit breaker, parallel bulk migration with timeouts, custom autoscroll toolbar toggle & webtoon gestures, and Trust All extensions)
+
 ## [1.10.9]
 
 ### Changes
