@@ -85,6 +85,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
@@ -156,6 +159,7 @@ class MangaDetailsPresenter(
     private val getRelatedMangaCache: GetRelatedMangaCache by injectLazy()
     private val setRelatedMangaCache: SetRelatedMangaCache by injectLazy()
     private val invalidateRelatedMangaCache: InvalidateRelatedMangaCache by injectLazy()
+    private val suggestionsRepository: eu.kanade.tachiyomi.data.suggestions.SuggestionsRepository by injectLazy()
     private val deleteTrack: DeleteTrack by injectLazy()
     private val getTrack: GetTrack by injectLazy()
     private val insertTrack: InsertTrack by injectLazy()
@@ -198,6 +202,9 @@ class MangaDetailsPresenter(
 
     val headerItem: MangaHeaderItem by lazy { MangaHeaderItem(mangaId, false) }
     val relatedMangaItem: RelatedMangaHeaderItem by lazy { RelatedMangaHeaderItem(mangaId) }
+
+    private val _suggestionsState = MutableStateFlow(eu.kanade.tachiyomi.data.suggestions.SuggestionsState())
+    val suggestionsState: StateFlow<eu.kanade.tachiyomi.data.suggestions.SuggestionsState> = _suggestionsState.asStateFlow()
     var tabletChapterHeaderItem: MangaHeaderItem? = null
         get() {
             when (view?.isTablet) {
@@ -300,6 +307,7 @@ class MangaDetailsPresenter(
             // already been created - otherwise the first push from here can be dropped because
             // there's no view to update yet.
             fetchRelatedMangaIfEnabled()
+            fetchSuggestionsIfEnabled()
         }
     }
 
@@ -325,6 +333,23 @@ class MangaDetailsPresenter(
         if (!isRelatedMangaExpanded()) return
         fetchRelatedManga()
     }
+
+    fun isSuggestionsEnabled(): Boolean = uiPreferences.showSuggestions().get()
+
+    fun fetchSuggestionsIfEnabled(forceRefresh: Boolean = false) {
+        if (!isSuggestionsEnabled()) return
+        presenterScope.launchIO {
+            _suggestionsState.value = _suggestionsState.value.copy(isLoading = true)
+            _suggestionsState.value = suggestionsRepository.getSuggestions(
+                mangaId = mangaId,
+                mangaTitle = if (::manga.isInitialized) manga.title else null,
+                forceRefresh = forceRefresh,
+            )
+        }
+    }
+
+    suspend fun findLibraryMatchForSuggestion(title: String): Manga? =
+        suggestionsRepository.findLibraryMatch(title)
 
     private fun fetchRelatedManga() {
         if (!isRelatedMangaEnabled()) return

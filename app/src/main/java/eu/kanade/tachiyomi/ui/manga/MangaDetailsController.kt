@@ -1183,6 +1183,28 @@ class MangaDetailsController :
         )
     }
 
+    override fun openSuggestion(suggestion: eu.kanade.tachiyomi.data.suggestions.MangaSuggestion) {
+        viewScope.launchIO {
+            val match = presenter.findLibraryMatchForSuggestion(suggestion.title)
+            withUIContext {
+                if (match != null) {
+                    router.pushController(MangaDetailsController(match, true).withFadeTransaction())
+                } else {
+                    globalSearch(suggestion.title)
+                }
+            }
+        }
+    }
+
+    override fun openSuggestionsScreen() {
+        router.pushController(
+            eu.kanade.tachiyomi.ui.manga.suggestions.SuggestionsController(
+                presenter.mangaId,
+                presenter.manga.title,
+            ).withFadeTransaction(),
+        )
+    }
+
     @SuppressLint("NotifyDataSetChanged")
     fun refreshAdapter() = adapter?.notifyDataSetChanged()
 

@@ -17,6 +17,10 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.widget.TextView
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
@@ -49,6 +53,7 @@ import eu.kanade.tachiyomi.source.nameBasedOnEnabledLanguages
 import eu.kanade.tachiyomi.ui.base.holder.BaseFlexibleViewHolder
 import eu.kanade.tachiyomi.ui.manga.related.RelatedMangaCardAdapter
 import eu.kanade.tachiyomi.ui.manga.related.RelatedMangaCardItem
+import eu.kanade.tachiyomi.ui.manga.suggestions.SuggestionsRow
 import eu.kanade.tachiyomi.ui.reader.viewer.countMissingChapters
 import eu.kanade.tachiyomi.util.isLocal
 import eu.kanade.tachiyomi.util.lang.toNormalized
@@ -60,6 +65,7 @@ import io.noties.markwon.Markwon
 import io.noties.markwon.SoftBreakAddsNewLinePlugin
 import io.noties.markwon.linkify.LinkifyPlugin
 import yokai.i18n.MR
+import yokai.presentation.theme.YokaiTheme
 import yokai.util.coil.MarkwonCoil3ImagesPlugin
 import yokai.util.coil.loadManga
 import yokai.util.lang.getString
@@ -100,6 +106,7 @@ class MangaHeaderHolder(
     private var showMoreButton = true
     var hadSelection = false
     private var canCollapse = true
+    private val activePresenter = mutableStateOf<MangaDetailsPresenter?>(null)
 
     private val relatedCardAdapter = RelatedMangaCardAdapter(
         object : RelatedMangaCardAdapter.OnMangaClickListener {
@@ -210,6 +217,23 @@ class MangaHeaderHolder(
                 LinearLayoutManager(itemView.context, LinearLayoutManager.HORIZONTAL, false)
             relatedRecycler?.adapter = relatedCardAdapter
             relatedTitleWrapper?.setOnClickListener { adapter.delegate.openRelatedMangaScreen() }
+            suggestionsComposeView?.apply {
+                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
+                setContent {
+                    YokaiTheme {
+                        val currentPresenter = activePresenter.value
+                        if (currentPresenter != null) {
+                            val state by currentPresenter.suggestionsState.collectAsState()
+                            SuggestionsRow(
+                                state = state,
+                                enabled = currentPresenter.isSuggestionsEnabled(),
+                                onSuggestionClick = { adapter.delegate.openSuggestion(it) },
+                                onSeeAllClick = { adapter.delegate.openSuggestionsScreen() },
+                            )
+                        }
+                    }
+                }
+            }
             if (startExpanded) {
                 expandDesc()
             } else {
@@ -395,6 +419,7 @@ class MangaHeaderHolder(
     @SuppressLint("SetTextI18n", "StringFormatInvalid")
     fun bind(item: MangaHeaderItem) {
         val presenter = adapter.delegate.mangaPresenter()
+        activePresenter.value = presenter
         val manga = presenter.manga
 
         if (binding == null) {

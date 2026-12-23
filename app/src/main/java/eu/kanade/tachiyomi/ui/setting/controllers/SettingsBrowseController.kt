@@ -314,6 +314,11 @@ class SettingsBrowseController : SettingsLegacyController() {
                 titleRes = MR.strings.enable_source_swipe_action
             }
             switchPreference {
+                bindTo(uiPreferences.showSuggestions())
+                titleRes = MR.strings.pref_show_suggestions
+                summaryRes = MR.strings.pref_show_suggestions_summary
+            }
+            switchPreference {
                 bindTo(sourcePreferences.relatedMangas())
                 titleRes = MR.strings.pref_related_mangas
                 summaryRes = MR.strings.pref_related_mangas_summary

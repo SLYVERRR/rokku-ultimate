@@ -207,5 +207,7 @@ class MangaDetailsAdapter(
         fun setFavButtonPopup(popupView: View)
         fun openRelatedManga(manga: eu.kanade.tachiyomi.domain.manga.models.Manga)
         fun openRelatedMangaScreen()
+        fun openSuggestion(suggestion: eu.kanade.tachiyomi.data.suggestions.MangaSuggestion)
+        fun openSuggestionsScreen()
     }
 }

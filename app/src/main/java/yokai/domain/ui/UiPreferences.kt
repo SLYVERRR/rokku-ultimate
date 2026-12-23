@@ -17,4 +17,6 @@ class UiPreferences(private val preferenceStore: PreferenceStore) {
     fun hideChapterMissingCount() = preferenceStore.getBoolean("hide_chapter_missing_count", false)
 
     fun expandRelatedMangas() = preferenceStore.getBoolean("expand_related_mangas", true)
+
+    fun showSuggestions() = preferenceStore.getBoolean("pref_show_suggestions", true)
 }
