@@ -8,6 +8,13 @@ The format is simplified version of [Keep a Changelog](https://keepachangelog.co
 - `Fixes` - Bugfixes
 - `Other` - Technical changes/updates
 
+## [1.10.11]
+
+### Changes
+- Synced upstream Rokku Nightly (r7616 @ d0c563edd)
+- docs: point repository links to rokku-app/rokku
+- fix(track): identify the app as rokku-app/rokku
+
 ## [1.10.10]
 
 ### Additions
