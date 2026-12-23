@@ -42,6 +42,21 @@ interface BaseViewer {
     fun moveToPrevious()
 
     /**
+     * Whether pages advance from right to left.
+     */
+    val isRightToLeft: Boolean get() = false
+
+    /**
+     * Whether this viewer scrolls continuously instead of turning whole pages.
+     */
+    val isScrollable: Boolean get() = false
+
+    /**
+     * Scrolls by [distance] pixels at once, if [isScrollable].
+     */
+    fun scrollBy(distance: Float) {}
+
+    /**
      * Called from the containing activity when a key [event] is received. It should return true
      * if the event was handled, false otherwise.
      */

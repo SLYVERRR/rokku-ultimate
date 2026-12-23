@@ -9,9 +9,11 @@ import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import eu.kanade.tachiyomi.data.database.models.hideChapterTitle
+import eu.kanade.tachiyomi.data.database.models.showChapterThumbnails
 import eu.kanade.tachiyomi.databinding.ChapterSortBottomSheetBinding
 import eu.kanade.tachiyomi.domain.manga.models.Manga
 import eu.kanade.tachiyomi.ui.manga.MangaDetailsController
+import eu.kanade.tachiyomi.util.chapter.NO_SCANLATOR
 import eu.kanade.tachiyomi.util.system.dpToPx
 import eu.kanade.tachiyomi.util.system.materialAlertDialog
 import eu.kanade.tachiyomi.util.system.rootWindowInsetsCompat
@@ -140,6 +142,10 @@ class ChaptersSortBottomSheet(controller: MangaDetailsController) :
         }
         setHideTitleListener()
 
+        binding.showThumbnails.isVisible = presenter.hasChapterThumbnails()
+        binding.showThumbnails.isChecked = presenter.manga.showChapterThumbnails(presenter.preferences)
+        setShowThumbnailsListener()
+
         binding.chapterFilterLayout.setAsDefaultFilter.setOnClickListener {
             presenter.setGlobalChapterFilters(
                 binding.chapterFilterLayout.showUnread.state,
@@ -157,13 +163,23 @@ class ChaptersSortBottomSheet(controller: MangaDetailsController) :
             binding.hideTitles.setOnCheckedChangeListener { _, _ -> }
             binding.hideTitles.isChecked = presenter.manga.hideChapterTitle(presenter.preferences)
             setHideTitleListener()
+            binding.showThumbnails.setOnCheckedChangeListener(null)
+            binding.showThumbnails.isChecked = presenter.manga.showChapterThumbnails(presenter.preferences)
+            setShowThumbnailsListener()
             binding.chapterFilterLayout.setAsDefaultFilter.isInvisible = true
             binding.chapterFilterLayout.resetAsDefaultFilter.isInvisible = true
         }
         binding.filterGroupsButton.isVisible = presenter.allChapterScanlators.size > 1
+        binding.preferredGroupsButton.isVisible = presenter.allChapterScanlators.size > 1
+        binding.preferredGroupsButton.setOnClickListener {
+            val shownScanlators = presenter.allChapterScanlators - presenter.excludedScanlators
+            ScanlatorPriorityDialog(activity, presenter.scanlatorPriority, shownScanlators) {
+                presenter.setScanlatorPriority(it)
+            }.show()
+        }
 
         binding.filterGroupsButton.setOnClickListener {
-            val scanlators = presenter.allChapterScanlators.toList()
+            val scanlators = presenter.allChapterScanlators.sortedBy { it == NO_SCANLATOR }
             val filteredScanlators =
                 presenter.excludedScanlators
                     .filter { it in scanlators }
@@ -171,7 +187,7 @@ class ChaptersSortBottomSheet(controller: MangaDetailsController) :
             val preselected = scanlators.map { it in filteredScanlators }.toBooleanArray()
             var alertDialog: AlertDialog? = null
             activity.materialAlertDialog()
-                .setNegativeStateItems(scanlators, preselected) { _, pos, checked ->
+                .setNegativeStateItems(scanlators.map { activity.scanlatorDisplayName(it) }, preselected) { _, pos, checked ->
                     if (checked) {
                         filteredScanlators.add(scanlators[pos])
                     } else {
@@ -199,6 +215,13 @@ class ChaptersSortBottomSheet(controller: MangaDetailsController) :
     private fun setHideTitleListener() {
         binding.hideTitles.setOnCheckedChangeListener { _, isChecked ->
             presenter.hideTitle(isChecked)
+            checkIfFilterMatchesDefault(binding.chapterFilterLayout.root)
+        }
+    }
+
+    private fun setShowThumbnailsListener() {
+        binding.showThumbnails.setOnCheckedChangeListener { _, isChecked ->
+            presenter.showThumbnails(isChecked)
             checkIfFilterMatchesDefault(binding.chapterFilterLayout.root)
         }
     }

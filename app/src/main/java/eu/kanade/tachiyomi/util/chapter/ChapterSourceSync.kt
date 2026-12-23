@@ -20,12 +20,14 @@ import yokai.domain.chapter.interactor.DeleteChapter
 import yokai.domain.chapter.interactor.GetChapter
 import yokai.domain.chapter.interactor.InsertChapter
 import yokai.domain.chapter.interactor.UpdateChapter
+import yokai.domain.chapter.models.ChapterDetails
 import yokai.domain.chapter.models.ChapterUpdate
 import yokai.domain.chapter.services.ChapterRecognition
 import yokai.domain.history.interactor.GetHistory
 import yokai.domain.history.interactor.UpsertHistory
 import yokai.domain.library.LibraryPreferences
 import yokai.domain.manga.interactor.GetExcludedScanlators
+import yokai.domain.manga.interactor.GetManga
 import yokai.domain.manga.interactor.UpdateManga
 import yokai.domain.manga.models.MangaUpdate
 import yokai.domain.manga.services.ChapterReleaseDate
@@ -41,12 +43,15 @@ import kotlin.time.Instant
  * @param rawSourceChapters a list of chapters from the source.
  * @param manga the manga of the chapters.
  * @param source the source of the chapters.
+ * @param refreshCounts whether a chapter is written when only its views and likes changed. They change all the time, and
+ * every write makes the library reload.
  * @return a pair of new insertions and deletions.
  */
 suspend fun syncChaptersWithSource(
     rawSourceChapters: List<SChapter>,
     manga: Manga,
     source: Source,
+    refreshCounts: Boolean = true,
     deleteChapter: DeleteChapter = Injekt.get(),
     getChapter: GetChapter = Injekt.get(),
     insertChapter: InsertChapter = Injekt.get(),
@@ -83,6 +88,9 @@ suspend fun syncChaptersWithSource(
     // Chapters whose metadata have changed.
     val toChange = mutableListOf<ChapterUpdate>()
 
+    // Chapters that changed in nothing that makes the manga count as updated.
+    val detailChanges = mutableListOf<ChapterUpdate>()
+
     val duplicates = dbChapters.groupBy { it.url }
         .filter { it.value.size > 1 }
         .flatMap { (_, chapters) ->
@@ -103,6 +111,7 @@ suspend fun syncChaptersWithSource(
         if (source is HttpSource) {
             source.prepareNewChapter(chapter, manga)
         }
+        chapter.scanlator = chapter.scanlator.scanlatorKey()
         chapter.chapter_number =
             ChapterRecognition.parseChapterNumber(chapter.name, manga.title, chapter.chapter_number)
 
@@ -112,6 +121,7 @@ suspend fun syncChaptersWithSource(
         if (dbChapter == null) {
             toAdd.add(chapter)
         } else {
+            val details = ChapterDetails.of(chapter)
             if (shouldUpdateDbChapter(dbChapter, chapter)) {
                 if ((dbChapter.name != chapter.name || dbChapter.scanlator != chapter.scanlator) &&
                     downloadManager.isChapterDownloaded(dbChapter, manga)
@@ -126,14 +136,18 @@ suspend fun syncChaptersWithSource(
                     chapterNumber = chapter.chapter_number.toDouble(),
                     sourceOrder = chapter.source_order.toLong(),
                     memo = chapter.memo,
+                    details = details,
                 )
                 toChange.add(update)
+            } else if (detailsChanged(ChapterDetails.of(dbChapter), details, refreshCounts)) {
+                detailChanges.add(ChapterUpdate(dbChapter.id!!, details = details))
             }
         }
     }
 
     // Return if there's nothing to add, delete or change, avoid unnecessary db transactions.
     if (toAdd.isEmpty() && toDelete.isEmpty() && toChange.isEmpty()) {
+        if (detailChanges.isNotEmpty()) updateChapter.awaitAll(detailChanges)
         val timeZone = TimeZone.currentSystemDefault()
         val window = FetchInterval.getWindow(Clock.System.now().toLocalDateTime(timeZone).date, timeZone)
         if (manga.fetch_interval == 0 || manga.next_update < window.start.toEpochMilliseconds()) {
@@ -203,7 +217,7 @@ suspend fun syncChaptersWithSource(
     // A first fetch lists the back catalogue, and chapters coming back under a deleted number were out already
     val foundRelease = dbChapters.isNotEmpty() &&
         toAdd.any { chapter ->
-            chapter.scanlator !in filteredScanlators &&
+            chapter.scanlator.scanlatorKey() !in filteredScanlators &&
                 !(chapter.isRecognizedNumber && chapter.chapter_number in deletedChapterNumbers)
         }
 
@@ -237,8 +251,8 @@ suspend fun syncChaptersWithSource(
             upsertHistory.awaitBulk(transferHistory(deletedHistory, toDelete, updatedToAdd))
         }
 
-        if (toChange.isNotEmpty()) {
-            updateChapter.awaitAll(toChange)
+        if (toChange.isNotEmpty() || detailChanges.isNotEmpty()) {
+            updateChapter.awaitAll(toChange + detailChanges)
         }
 
         updateManga.await(
@@ -257,7 +271,7 @@ suspend fun syncChaptersWithSource(
 
     return Pair(
         updatedToAdd.filterNot {
-            it.url in changedOrDuplicateReadUrls || it.scanlator in filteredScanlators
+            it.url in changedOrDuplicateReadUrls || it.scanlator.scanlatorKey() in filteredScanlators
         },
         toDelete.filterNot { it.url in changedOrDuplicateReadUrls },
     )
@@ -312,7 +326,7 @@ suspend fun updateFetchInterval(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Logger.w(e) { "Failed to update the fetch interval of ${manga.title}" }
+        Logger.w(e) { "Failed to update the fetch interval of mangaId=${manga.id}" }
     }
 }
 
@@ -362,7 +376,7 @@ private suspend fun computeFetchInterval(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Logger.w(e) { "Failed to work out the fetch interval of ${manga.title}" }
+        Logger.w(e) { "Failed to work out the fetch interval of mangaId=${manga.id}" }
         null
     }
 }
@@ -383,7 +397,7 @@ internal fun chaptersAfterSync(
     val kept = dbChapters.filter { it.id !in deletedIds }.map { chapter ->
         newUploadDates[chapter.id]?.let { date -> chapter.copy().apply { date_upload = date } } ?: chapter
     }
-    return (kept + added).filter { it.scanlator !in excludedScanlators }
+    return (kept + added).filter { it.scanlator.scanlatorKey() !in excludedScanlators }
 }
 
 // checks if the chapter in db needs updated
@@ -395,6 +409,9 @@ private fun shouldUpdateDbChapter(dbChapter: Chapter, sourceChapter: Chapter): B
         dbChapter.source_order != sourceChapter.source_order ||
         dbChapter.memo != sourceChapter.memo
 }
+
+internal fun detailsChanged(saved: ChapterDetails, new: ChapterDetails, refreshCounts: Boolean): Boolean =
+    saved != if (refreshCounts) new else new.copy(stats = saved.stats)
 
 /**
  * Immediately pulls fresh details and/or the chapter list for [manga] from [source], for a
@@ -409,19 +426,22 @@ suspend fun fetchAndApplyMangaUpdateOnAdd(
     fetchDetails: Boolean,
     fetchChapters: Boolean,
     updateManga: UpdateManga = Injekt.get(),
+    getManga: GetManga = Injekt.get(),
 ) {
     if (!fetchDetails && !fetchChapters) return
     try {
+        if (fetchDetails) getManga.loadDetails(manga)
         val update = source.getMangaUpdate(manga.copy(), emptyList(), fetchDetails, fetchChapters)
         if (fetchDetails) {
-            manga.copyFrom(update.manga)
+            manga.copyFrom(update.manga())
             manga.initialized = true
             updateManga.await(manga.toMangaUpdate())
         }
-        if (fetchChapters && update.chapters.isNotEmpty()) {
-            syncChaptersWithSource(update.chapters, manga, source)
+        val chapters = if (fetchChapters) update.chapters() else emptyList()
+        if (chapters.isNotEmpty()) {
+            syncChaptersWithSource(chapters, manga, source)
         }
     } catch (e: Exception) {
-        Logger.w(e) { "Failed to fetch metadata/chapters on add for ${manga.title}" }
+        Logger.w(e) { "Failed to fetch metadata/chapters on add for mangaId=${manga.id} source=${source.id}" }
     }
 }

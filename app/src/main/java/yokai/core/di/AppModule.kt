@@ -1,10 +1,7 @@
 package yokai.core.di
 
 import android.app.Application
-import androidx.sqlite.db.SupportSQLiteDatabase
 import app.cash.sqldelight.db.SqlDriver
-import app.cash.sqldelight.driver.android.AndroidSqliteDriver
-import co.touchlab.kermit.Logger
 import com.chuckerteam.chucker.api.ChuckerCollector
 import com.chuckerteam.chucker.api.ChuckerInterceptor
 import eu.kanade.tachiyomi.BuildConfig
@@ -23,7 +20,6 @@ import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.source.SourceManager
 import eu.kanade.tachiyomi.util.chapter.ChapterFilter
 import eu.kanade.tachiyomi.util.manga.MangaShortcutManager
-import io.requery.android.database.sqlite.RequerySQLiteOpenHelperFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -44,61 +40,7 @@ import yokai.domain.storage.StorageManager
 fun appModule(app: Application) = module {
     single { app }
 
-    single<SqlDriver> {
-        AndroidSqliteDriver(
-            schema = Database.Schema,
-            context = app,
-            name = "tachiyomi.db",
-            // factory = if (BuildConfig.DEBUG && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            //     // Support database inspector in Android Studio
-            //     FrameworkSQLiteOpenHelperFactory()
-            // } else {
-            //     RequerySQLiteOpenHelperFactory()
-            // },
-            factory = RequerySQLiteOpenHelperFactory(),
-            callback = object : AndroidSqliteDriver.Callback(Database.Schema) {
-                override fun onOpen(db: SupportSQLiteDatabase) {
-                    super.onOpen(db)
-                    setPragma(db, "foreign_keys = ON")
-                    setPragma(db, "journal_mode = WAL")
-                    setPragma(db, "synchronous = NORMAL")
-                    setPragma(db, "temp_store = MEMORY")
-                    setPragma(db, "cache_size = -64000")
-
-                    // High-performance query and sync indexes
-                    db.execSQL("CREATE INDEX IF NOT EXISTS mangas_source_url_index ON mangas(source, url)")
-                    db.execSQL("CREATE INDEX IF NOT EXISTS mangas_title_index ON mangas(title)")
-                    db.execSQL("CREATE INDEX IF NOT EXISTS mangas_source_index ON mangas(source)")
-                    db.execSQL("CREATE INDEX IF NOT EXISTS chapters_manga_id_url_index ON chapters(manga_id, url)")
-                    db.execSQL("CREATE INDEX IF NOT EXISTS chapters_url_index ON chapters(url)")
-                    db.execSQL("CREATE INDEX IF NOT EXISTS history_last_read_index ON history(history_last_read)")
-                }
-
-                private fun setPragma(db: SupportSQLiteDatabase, pragma: String) {
-                    val cursor = db.query("PRAGMA $pragma")
-                    cursor.moveToFirst()
-                    cursor.close()
-                }
-
-                // Not sure if this is still needed, but just in case
-                override fun onConfigure(db: SupportSQLiteDatabase) {
-                    db.setForeignKeyConstraintsEnabled(true)
-                }
-
-                override fun onCreate(db: SupportSQLiteDatabase) {
-                    Logger.d { "Creating new database..." }
-                    super.onCreate(db)
-                }
-
-                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
-                    if (oldVersion < newVersion) {
-                        Logger.d { "Upgrading database from $oldVersion to $newVersion" }
-                        super.onUpgrade(db, oldVersion, newVersion)
-                    }
-                }
-            },
-        )
-    }
+    single<SqlDriver> { createDatabaseDriver(app, "tachiyomi.db") }
 
     single {
         Database(

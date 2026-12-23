@@ -224,9 +224,10 @@ class MigrationListController(bundle: Bundle? = null) :
                                                                     fetchDetails = false,
                                                                     fetchChapters = true,
                                                                 )
+                                                                val chapters = update.chapters()
                                                                 try {
                                                                     syncChaptersWithSource(
-                                                                        update.chapters,
+                                                                        chapters,
                                                                         localManga,
                                                                         source,
                                                                     )
@@ -235,7 +236,7 @@ class MigrationListController(bundle: Bundle? = null) :
                                                                 }
                                                                 manga.progress.value =
                                                                     validSources.size to processedSources.incrementAndGet()
-                                                                localManga to update.chapters.size
+                                                                localManga to chapters.size
                                                             } else {
                                                                 null
                                                             }
@@ -269,7 +270,7 @@ class MigrationListController(bundle: Bundle? = null) :
                                                                 chapters = emptyList(),
                                                                 fetchDetails = false,
                                                                 fetchChapters = true,
-                                                            ).chapters
+                                                            ).chapters()
                                                         } catch (e: java.lang.Exception) {
                                                             Logger.e(e) {
                                                                 "Something went wrong while trying to retrieve chapter list"
@@ -306,13 +307,14 @@ class MigrationListController(bundle: Bundle? = null) :
 
                             if (result != null && result.thumbnail_url == null) {
                                 try {
+                                    getManga.loadDetails(result)
                                     val newManga =
                                         sourceManager.getOrStub(result.source).getMangaUpdate(
                                             manga = result,
                                             chapters = emptyList(),
                                             fetchDetails = true,
                                             fetchChapters = false,
-                                        ).manga
+                                        ).manga()
                                     result.copyFrom(newManga)
 
                                     updateManga.await(result.toMangaUpdate())
@@ -330,8 +332,6 @@ class MigrationListController(bundle: Bundle? = null) :
                                 adapter?.sourceFinished()
                             }
                         }
-                    }
-                }
             }.awaitAll()
         }
     }
@@ -445,6 +445,7 @@ class MigrationListController(bundle: Bundle? = null) :
             val result = CoroutineScope(target.migrationJob).async {
                 val localManga = smartSearchEngine.networkToLocalManga(manga, source.id)
                 try {
+                    getManga.loadDetails(localManga)
                     val update = source.getMangaUpdate(
                         manga = localManga,
                         chapters = emptyList(),
@@ -452,14 +453,14 @@ class MigrationListController(bundle: Bundle? = null) :
                         fetchChapters = true,
                     )
                     try {
-                        localManga.copyFrom(update.manga)
+                        localManga.copyFrom(update.manga())
                         updateManga.await(localManga.toMangaUpdate())
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         // Details sync is non-fatal; chapters may still migrate.
                     }
-                    withIOContext { syncChaptersWithSource(update.chapters, localManga, source) }
+                    withIOContext { syncChaptersWithSource(update.chapters(), localManga, source) }
                     localManga
                 } catch (e: CancellationException) {
                     throw e

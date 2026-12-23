@@ -14,6 +14,7 @@ import eu.kanade.tachiyomi.data.track.myanimelist.MALTokenExpired
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.isAuthError
 import eu.kanade.tachiyomi.network.isServerError
+import eu.kanade.tachiyomi.source.LocalChapterNotFoundException
 import eu.kanade.tachiyomi.source.SourceNotFoundException
 import eu.kanade.tachiyomi.ui.reader.loader.MissingDownloadedPageException
 import eu.kanade.tachiyomi.ui.reader.loader.SourceNotInstalledException
@@ -22,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerializationException
 import nl.adaptivity.xmlutil.serialization.XmlParsingException
 import org.jsoup.HttpStatusException
+import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -235,6 +237,16 @@ class CrashlyticsLogWriter : LogWriter() {
      * site's key or payload seeds missing from its page, a Spanish "page list not found" (same
      * category as "Page list not found"), and a source answering HTTP 419 (an expired session or
      * CSRF token on the site).
+     *
+     * Also skips the DNS-over-HTTPS provider answering a lookup with a 5xx ("response: 502 ",
+     * okhttp's DnsOverHttps message, same category as UnknownHostException) and the JMComic
+     * extension reporting its own server error ("禁漫服务器异常，请稍后重试").
+     *
+     * Also skips an HTTP/2 stream the server closed mid-body (a message-less EOFException thrown
+     * from okhttp's http2 package), a local-library chapter file that is no longer there, a
+     * Russian paid-chapter notice ("Глава платная. "), an extension finding no images on the
+     * site's mobile reader page, and DownloadManager failing because external storage is
+     * unavailable.
      */
     internal fun Throwable.isIgnoredForCrashlytics(): Boolean {
         var current: Throwable? = this
@@ -256,7 +268,17 @@ class CrashlyticsLogWriter : LogWriter() {
                 is NoPagesException,
                 // A malformed ComicInfo.xml in the user's own local-library folder; LocalSource already logs and skips it.
                 is XmlParsingException,
+                // The local-library chapter file was moved, deleted or its storage is unmounted; the reader shows the message.
+                is LocalChapterNotFoundException,
                 -> return true
+
+                // The server closing an HTTP/2 stream mid-body; okhttp raises it with no message.
+                is EOFException -> if (
+                    current.message == null &&
+                    current.stackTrace.firstOrNull()?.className?.startsWith("okhttp3.internal.http2.") == true
+                ) {
+                    return true
+                }
 
                 is HttpException -> if (
                     current.isAuthError || current.isServerError ||
@@ -306,7 +328,10 @@ class CrashlyticsLogWriter : LogWriter() {
                     current.message?.startsWith("unexpected end of stream on ") == true ||
                     current.message?.matches(HTTP_STATUS_MESSAGE) == true ||
                     current.message?.matches(EXTENSION_HTTP_HINT) == true ||
-                    current.message?.matches(EXTENSION_MANIFEST_ERROR) == true
+                    current.message?.matches(EXTENSION_MANIFEST_ERROR) == true ||
+                    current.message?.matches(DOH_SERVER_ERROR) == true ||
+                    // An extension forwarding the WebView's own net error (connection lost or switched mid-load).
+                    current.message?.matches(WEBVIEW_NET_ERROR) == true
                 ) {
                     return true
                 }
@@ -314,8 +339,13 @@ class CrashlyticsLogWriter : LogWriter() {
                 is IllegalStateException -> if (
                     current.message == "Invalid image" ||
                     current.message == "No cover specified" ||
+                    // BitmapRegionDecoder returned null for a page it could not decode; the unsplit page is kept.
+                    current.message == "Could not decode split image region" ||
                     current.message == "Failed to read the page list" ||
                     current.message == "getMangaUpdate must not be called concurrently for same manga" ||
+                    current.message == "No images found on the mobile reader page" ||
+                    // DownloadManager.Request when the device's external storage is unavailable.
+                    current.message == "Failed to get external storage files directory" ||
                     current.message?.startsWith("Calls to setForegroundAsync() must complete before") == true
                 ) {
                     return true
@@ -338,7 +368,9 @@ class CrashlyticsLogWriter : LogWriter() {
                     // site's response into its own DTO - the site's API/markup changed.
                     current.message?.contains("eu.kanade.tachiyomi.multisrc.") == true ||
                     // Same for a single extension's own DTO.
-                    current.message?.contains("serial name 'eu.kanade.tachiyomi.extension.") == true
+                    current.message?.contains("serial name 'eu.kanade.tachiyomi.extension.") == true ||
+                    // A minified extension's DTO rejecting a null list from the site's API.
+                    current.message?.contains("at path: \$.data.comicInfo.items") == true
                 ) {
                     return true
                 }
@@ -392,6 +424,8 @@ class CrashlyticsLogWriter : LogWriter() {
                 current.message == "Couldn't read the site's key, try again later" ||
                 current.message == "Failed to find payload seeds" ||
                 current.message == "No se encontró la lista de páginas" ||
+                current.message == "禁漫服务器异常，请稍后重试" ||
+                current.message == "Эта глава платная. Используйте сайт, чтобы купить и прочитать ее." ||
                 // The full message is "<prefix>: <raw SQL query> - Can't find FULLTEXT index ...".
                 current.message?.endsWith("Can't find FULLTEXT index matching the column list") == true ||
                 // Extensions phrase this differently (e.g. "Refresh the chapter list."); match loosely.
@@ -421,7 +455,11 @@ class CrashlyticsLogWriter : LogWriter() {
             if (current.message?.startsWith("Exception in CronetUrlRequest: net::ERR_") == true) return true
             if (current.message?.startsWith("Image src not found at ") == true) return true
             if (current.message?.startsWith("URL серии изменился. Перенесите/мигрируйте с ") == true) return true
+            if (current.message?.startsWith("Глава платная. ") == true) return true
             if (current.message?.matches(EXTENSION_UNKNOWN_SEARCH_TERM) == true) return true
+            if (current.message?.matches(EXTENSION_RATE_LIMIT) == true) return true
+            // The user hasn't installed (or trusted) the Keiyoushi Runtime extension some sources need.
+            if (current.message?.startsWith("Keiyoushi Runtime isn't installed or didn't load") == true) return true
             // A cover response whose Brotli body arrived corrupted from the source's server.
             if (current.javaClass.simpleName == "BrotliRuntimeException") return true
             if (current.message?.matches(CHAPTER_NOT_IN_LIST) == true) return true
@@ -459,7 +497,12 @@ class CrashlyticsLogWriter : LogWriter() {
         val EXTENSION_HTTP_ERROR = Regex("""HTTP error (5\d{2}|40[01345]|410|429|451)""")
         val EXTENSION_ERROR_HTTP_STATUS = Regex("""Error HTTP \d{3}""")
         val EXTENSION_UNKNOWN_SEARCH_TERM = Regex("""(No category ".+" was found|Unknown query: ".+")""")
+        val EXTENSION_RATE_LIMIT = Regex("""Too many requests, please try again in \d+ seconds?\.""")
+        val WEBVIEW_NET_ERROR = Regex("""net::ERR_[A-Z_]+""")
         val CHAPTER_NOT_IN_LIST = Regex("""Requested chapter of id \d+ not found in chapter list""")
+
+        /** Matches "response: 502 ", okhttp's DnsOverHttps IOException when the DoH provider fails. */
+        val DOH_SERVER_ERROR = Regex("""response: 5\d{2}\b.*""")
 
         /** Matches "Error: manifest 428", an extension's IOException for a failed manifest request. */
         val EXTENSION_MANIFEST_ERROR = Regex("""Error: manifest \d{3}""")

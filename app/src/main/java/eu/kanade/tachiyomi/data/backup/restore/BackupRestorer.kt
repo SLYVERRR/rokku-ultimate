@@ -2,15 +2,18 @@ package eu.kanade.tachiyomi.data.backup.restore
 
 import android.content.Context
 import android.net.Uri
+import eu.kanade.tachiyomi.data.backup.BackupDecoder
 import eu.kanade.tachiyomi.data.backup.BackupNotifier
 import eu.kanade.tachiyomi.data.backup.models.Backup
+import eu.kanade.tachiyomi.data.backup.models.BackupCategory
+import eu.kanade.tachiyomi.data.backup.models.BackupManga
 import eu.kanade.tachiyomi.data.backup.restore.restorers.CategoriesBackupRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.ExtensionReposBackupRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.MangaBackupRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.PreferenceBackupRestorer
-import eu.kanade.tachiyomi.util.BackupUtil
 import eu.kanade.tachiyomi.util.system.createFileInCacheDir
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -31,6 +34,7 @@ class BackupRestorer(
     private val mangaBackupRestorer: MangaBackupRestorer = MangaBackupRestorer(),
     private val preferenceBackupRestorer: PreferenceBackupRestorer = PreferenceBackupRestorer(context),
     private val extensionReposBackupRestorer: ExtensionReposBackupRestorer = ExtensionReposBackupRestorer(),
+    private val backupDecoder: BackupDecoder = BackupDecoder(context),
 ) {
     companion object {
         private const val RESTORE_CHUNK_SIZE = 100
@@ -46,8 +50,18 @@ class BackupRestorer(
     private val errors = mutableListOf<Pair<Date, String>>()
 
     suspend fun restore(uri: Uri, options: RestoreOptions = RestoreOptions()) {
-        val backup = BackupUtil.decodeBackup(context, uri)
-        restore(backup, options)
+        val startTime = System.currentTimeMillis()
+        restoreProgress = 0
+        errors.clear()
+
+        performRestore(uri, options)
+
+        val endTime = System.currentTimeMillis()
+        val time = endTime - startTime
+
+        val logFile = writeErrorLog()
+
+        notifier?.showRestoreComplete(time, errors.size, logFile.parent, logFile.name)
     }
 
     suspend fun restore(backup: Backup, options: RestoreOptions = RestoreOptions()) {
@@ -65,6 +79,34 @@ class BackupRestorer(
         notifier?.showRestoreComplete(time, errors.size, logFile.parent, logFile.name)
     }
 
+    private suspend fun performRestore(uri: Uri, options: RestoreOptions) {
+        val (entryCount, backup) = backupDecoder.decodeMetadata(uri)
+
+        restoreAmount = (if (options.libraryEntries) entryCount else 0) +
+            listOf(options.categories, options.appPrefs, options.sourcePrefs, options.extensionRepos).count { it }
+
+        sourceMapping = backup.backupSources.associate { it.sourceId to it.name }
+
+        coroutineScope {
+            restoreMetadata(backup, options)
+
+            // Restore individual manga
+            if (options.libraryEntries) {
+                val existingMangaMap = getManga.awaitAll().associateBy { "${it.source}|${it.url}" }
+                val chunk = mutableListOf<BackupManga>()
+                backupDecoder.decodeEntries(uri).collect { manga ->
+                    chunk += manga
+                    if (chunk.size == RESTORE_CHUNK_SIZE) {
+                        restoreMangaChunk(chunk, backup.backupCategories, existingMangaMap)
+                        chunk.clear()
+                    }
+                }
+                if (chunk.isNotEmpty()) restoreMangaChunk(chunk, backup.backupCategories, existingMangaMap)
+            }
+        }
+        // TODO: optionally trigger online library + tracker update
+    }
+
     private suspend fun performRestore(backup: Backup, options: RestoreOptions) {
         restoreAmount = (if (options.libraryEntries) backup.backupManga.size else 0) +
             listOf(options.categories, options.appPrefs, options.sourcePrefs, options.extensionRepos).count { it }
@@ -72,67 +114,79 @@ class BackupRestorer(
         sourceMapping = backup.backupSources.associate { it.sourceId to it.name }
 
         coroutineScope {
-            // Restore categories
-            if (options.categories && backup.backupCategories.isNotEmpty()) {
-                ensureActive()
-                categoriesBackupRestorer.restoreCategories(backup.backupCategories) {
-                    restoreProgress += 1
-                    showRestoreProgress(restoreProgress, restoreAmount, context.getString(MR.strings.categories))
-                }
-            }
-
-            if (options.appPrefs) {
-                ensureActive()
-                preferenceBackupRestorer.restoreAppPreferences(backup.backupPreferences) {
-                    restoreProgress += 1
-                    showRestoreProgress(restoreProgress, restoreAmount, context.getString(MR.strings.app_settings))
-                }
-            }
-            if (options.sourcePrefs) {
-                ensureActive()
-                preferenceBackupRestorer.restoreSourcePreferences(backup.backupSourcePreferences) {
-                    restoreProgress += 1
-                    showRestoreProgress(restoreProgress, restoreAmount, context.getString(MR.strings.source_settings))
-                }
-            }
-            if (options.extensionRepos) {
-                ensureActive()
-                extensionReposBackupRestorer.restoreExtensionRepos(backup.backupExtensionRepo)
-                restoreProgress += 1
-                showRestoreProgress(restoreProgress, restoreAmount, context.getString(MR.strings.source_repos))
-            }
+            restoreMetadata(backup, options)
 
             // Restore individual manga
             if (options.libraryEntries) {
                 val existingMangaMap = getManga.awaitAll().associateBy { "${it.source}|${it.url}" }
                 backup.backupManga.chunked(RESTORE_CHUNK_SIZE).forEach { chunk ->
-                    var lastTitle = ""
-                    handler.await(inTransaction = true) {
-                        chunk.forEach {
-                            ensureActive()
-                            mangaBackupRestorer.restoreManga(
-                                it,
-                                backup.backupCategories,
-                                existingMangaMap = existingMangaMap,
-                                onComplete = { manga ->
-                                    restoreProgress += 1
-                                    lastTitle = manga.title
-                                },
-                                onError = { manga, e ->
-                                    val sourceName = sourceMapping[manga.source] ?: manga.source.toString()
-                                    errors.add(Date() to "${manga.title} [$sourceName]: ${e.message}")
-                                },
-                            )
-                        }
-                    }
-                    // Only post one notification update per chunk instead of per manga: repeatedly
-                    // hitting NotificationManager (a Binder IPC, rate-limited by the OS) dominates
-                    // restore time once the manga themselves are restored in batched transactions.
-                    showRestoreProgress(restoreProgress, restoreAmount, lastTitle)
+                    restoreMangaChunk(chunk, backup.backupCategories, existingMangaMap)
                 }
             }
         }
         // TODO: optionally trigger online library + tracker update
+    }
+
+    private suspend fun restoreMetadata(backup: Backup, options: RestoreOptions) = coroutineScope {
+        // Restore categories
+        if (options.categories && backup.backupCategories.isNotEmpty()) {
+            ensureActive()
+            categoriesBackupRestorer.restoreCategories(backup.backupCategories) {
+                restoreProgress += 1
+                showRestoreProgress(restoreProgress, restoreAmount, context.getString(MR.strings.categories))
+            }
+        }
+
+        if (options.appPrefs) {
+            ensureActive()
+            preferenceBackupRestorer.restoreAppPreferences(backup.backupPreferences) {
+                restoreProgress += 1
+                showRestoreProgress(restoreProgress, restoreAmount, context.getString(MR.strings.app_settings))
+            }
+        }
+        if (options.sourcePrefs) {
+            ensureActive()
+            preferenceBackupRestorer.restoreSourcePreferences(backup.backupSourcePreferences) {
+                restoreProgress += 1
+                showRestoreProgress(restoreProgress, restoreAmount, context.getString(MR.strings.source_settings))
+            }
+        }
+        if (options.extensionRepos) {
+            ensureActive()
+            extensionReposBackupRestorer.restoreExtensionRepos(backup.backupExtensionRepo)
+            restoreProgress += 1
+            showRestoreProgress(restoreProgress, restoreAmount, context.getString(MR.strings.source_repos))
+        }
+    }
+
+    private suspend fun restoreMangaChunk(
+        chunk: List<BackupManga>,
+        backupCategories: List<BackupCategory>,
+        existingMangaMap: Map<String, eu.kanade.tachiyomi.domain.manga.models.Manga>,
+    ) {
+        var lastTitle = ""
+        handler.await(inTransaction = true) {
+            chunk.forEach {
+                currentCoroutineContext().ensureActive()
+                mangaBackupRestorer.restoreManga(
+                    it,
+                    backupCategories,
+                    existingMangaMap = existingMangaMap,
+                    onComplete = { manga ->
+                        restoreProgress += 1
+                        lastTitle = manga.title
+                    },
+                    onError = { manga, e ->
+                        val sourceName = sourceMapping[manga.source] ?: manga.source.toString()
+                        errors.add(Date() to "${manga.title} [$sourceName]: ${e.message}")
+                    },
+                )
+            }
+        }
+        // Only post one notification update per chunk instead of per manga: repeatedly
+        // hitting NotificationManager (a Binder IPC, rate-limited by the OS) dominates
+        // restore time once the manga themselves are restored in batched transactions.
+        showRestoreProgress(restoreProgress, restoreAmount, lastTitle)
     }
 
     /**

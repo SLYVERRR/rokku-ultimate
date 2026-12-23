@@ -112,7 +112,10 @@ class LocalSource(private val context: Context) : CatalogueSource, UnmeteredSour
             // Prefer directory that already has a cover, else use the first one (primary)
             val dir = dirs.find { getCoverFile(it) != null } ?: dirs.first()
 
-            val cover = getCoverFile(dir) ?: dir.createFile(COVER_NAME)!!
+            val cover = getCoverFile(dir) ?: dir.createFile(COVER_NAME) ?: run {
+                input.close()
+                return null
+            }
             // It might not exist if using the external SD card
             cover.parentFile?.parentFile?.createDirectory(cover.parentFile?.name)
             input.use {
@@ -142,7 +145,7 @@ class LocalSource(private val context: Context) : CatalogueSource, UnmeteredSour
                 val date = LocalDate.parse("$year-$month-$day")
                 chapter.date_upload = date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
             } catch (e: DateTimeException) {
-                Logger.e(e) { "Unable to parse ComicInfo date for ${chapter.name}" }
+                Logger.e(e) { "Unable to parse ComicInfo date" }
             }
         }
 
@@ -431,7 +434,7 @@ class LocalSource(private val context: Context) : CatalogueSource, UnmeteredSour
             .firstOrNull()
 
         if (chapFile == null || !chapFile.exists()) {
-            throw Exception(context.getString(MR.strings.chapter_not_found))
+            throw LocalChapterNotFoundException(context.getString(MR.strings.chapter_not_found))
         }
 
         return getFormat(chapFile)
@@ -532,5 +535,7 @@ class LocalSource(private val context: Context) : CatalogueSource, UnmeteredSour
         data class Epub(val file: UniFile) : Format()
     }
 }
+
+class LocalChapterNotFoundException(message: String) : Exception(message)
 
 private val SUPPORTED_ARCHIVE_TYPES = listOf("zip", "cbz", "rar", "cbr", "7z", "cb7", "tar", "cbt")

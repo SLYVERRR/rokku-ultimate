@@ -10,7 +10,7 @@ shizuku = "13.1.5"
 sqlite = "2.7.1"
 sqldelight = "2.4.1"
 junit = "6.1.3"
-kermit = "2.2.0"
+kermit = "2.2.1"
 koin = "4.2.2"
 leakcanary = "2.14"
 voyager = "2.2.21-1.10.3"
@@ -20,7 +20,7 @@ aboutlibraries = { module = "com.mikepenz:aboutlibraries-compose-m3", version.re
 
 chucker-library-no-op = { module = "com.github.ChuckerTeam.Chucker:library-no-op", version.ref = "chucker" }
 chucker-library = { module = "com.github.ChuckerTeam.Chucker:library", version.ref = "chucker" }
-coil3-bom = { module = "io.coil-kt.coil3:coil-bom", version = "3.6.3" }
+coil3-bom = { module = "io.coil-kt.coil3:coil-bom", version = "3.7.0" }
 coil3 = { module = "io.coil-kt.coil3:coil" }
 coil3-compose = { module = "io.coil-kt.coil3:coil-compose" }
 coil3-svg = { module = "io.coil-kt.coil3:coil-svg" }
@@ -35,13 +35,14 @@ directionalviewpager = { module = "com.github.tachiyomiorg:DirectionalViewPager"
 disklrucache = { module = "com.jakewharton:disklrucache", version = "2.0.2" }
 fastadapter-extensions-binding = { module = "com.mikepenz:fastadapter-extensions-binding", version.ref = "fast_adapter" }
 fastadapter = { module = "com.mikepenz:fastadapter", version.ref = "fast_adapter" }
-firebase = { module = "com.google.firebase:firebase-bom", version = "35.2.0" }
+firebase = { module = "com.google.firebase:firebase-bom", version = "35.3.0" }
 firebase-analytics = { module = "com.google.firebase:firebase-analytics" }
 firebase-crashlytics = { module = "com.google.firebase:firebase-crashlytics" }
 flexbox = { module = "com.google.android.flexbox:flexbox", version = "3.0.0" }
 flexible-adapter-ui = { module = "eu.davidea:flexible-adapter-ui", version = "1.0.0" }
 flexible-adapter = { module = "eu.davidea:flexible-adapter", version = "5.1.0" }
-image-decoder = { module = "com.github.tachiyomiorg:image-decoder", version = "41c059e540" }
+image-decoder = { module = "ca.mpreg:imagedecoder", version = "18" }
+webgpuviewer = { module = "ca.mpreg:webgpuviewer", version = "60" }
 
 kermit = { module = "co.touchlab:kermit", version.ref = "kermit" }
 
@@ -49,7 +50,7 @@ koin-bom = { module = "io.insert-koin:koin-bom", version.ref = "koin" }
 koin-core = { module = "io.insert-koin:koin-core" }
 koin-injekt = { module = "com.github.null2264:injekt-koin", version = "aad18b6148" }
 
-kotest-assertions = { module = "io.kotest:kotest-assertions-core", version = "6.2.7" }
+kotest-assertions = { module = "io.kotest:kotest-assertions-core", version = "6.3.0" }
 
 leakcanary-android = { module = "com.squareup.leakcanary:leakcanary-android", version.ref = "leakcanary" }
 leakcanary-plumber = { module = "com.squareup.leakcanary:plumber-android", version.ref = "leakcanary" }
@@ -98,7 +99,7 @@ sqldelight-android-driver = { module = "app.cash.sqldelight:android-driver", ver
 sqldelight-android-paging = { module = "app.cash.sqldelight:androidx-paging3-extensions", version.ref = "sqldelight" }
 sqldelight-dialects-sql = { module = "app.cash.sqldelight:sqlite-3-38-dialect", version.ref = "sqldelight" }
 
-subsamplingscaleimageview = { module = "com.github.null2264:subsampling-scale-image-view", version = "f7b674ebdd" }
+subsamplingscaleimageview = { module = "com.github.mihonapp:subsampling-scale-image-view", version = "72a0537151" }
 shizuku-api = { module = "dev.rikka.shizuku:api", version.ref = "shizuku" }
 shizuku-provider = { module = "dev.rikka.shizuku:provider", version.ref = "shizuku" }
 taptargetview = { module = "com.getkeepsafe.taptargetview:taptargetview", version = "1.15.0" }
@@ -116,7 +117,7 @@ aboutlibraries-android = { id = "com.mikepenz.aboutlibraries.plugin.android", ve
 firebase-crashlytics = { id = "com.google.firebase.crashlytics", version = "3.0.8" }
 google-services = { id = "com.google.gms.google-services", version = "4.6.0" }
 gradle-versions = { id = "com.github.ben-manes.versions", version = "0.67.0" }
-kotlinter = { id = "org.jmailen.kotlinter", version = "5.7.1" }
+kotlinter = { id = "org.jmailen.kotlinter", version = "6.0.0" }
 moko = { id = "dev.icerock.mobile.multiplatform-resources", version.ref = "moko" }
 sqldelight = { id = "app.cash.sqldelight", version.ref = "sqldelight" }
 

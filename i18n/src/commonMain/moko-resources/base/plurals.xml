@@ -20,6 +20,16 @@
         <item quantity="other">%d categories</item>
     </plurals>
 
+    <plurals name="auto_scroll_interval">
+        <item quantity="one">%1$d second a screen</item>
+        <item quantity="other">%1$d seconds a screen</item>
+    </plurals>
+
+    <plurals name="auto_flip_interval">
+        <item quantity="one">%1$d second a page</item>
+        <item quantity="other">%1$d seconds a page</item>
+    </plurals>
+
     <plurals name="for_n_titles">
         <item quantity="one">For %d title</item>
         <item quantity="other">For %d titles</item>
@@ -116,6 +126,30 @@
 
     <plurals name="_languages">
         <item quantity="other">%d languages</item>
+    </plurals>
+
+    <!-- %1$s: shortened number, such as 12K -->
+    <plurals name="views_">
+        <item quantity="one">%1$s view</item>
+        <item quantity="other">%1$s views</item>
+    </plurals>
+
+    <!-- %1$s: shortened number, such as 12K -->
+    <plurals name="likes_">
+        <item quantity="one">%1$s like</item>
+        <item quantity="other">%1$s likes</item>
+    </plurals>
+
+    <!-- %1$s: shortened number, such as 12K -->
+    <plurals name="followers_">
+        <item quantity="one">%1$s follower</item>
+        <item quantity="other">%1$s followers</item>
+    </plurals>
+
+    <!-- %1$s: shortened number, such as 12K -->
+    <plurals name="votes_">
+        <item quantity="one">%1$s vote</item>
+        <item quantity="other">%1$s votes</item>
     </plurals>
 
     <plurals name="after_minutes">

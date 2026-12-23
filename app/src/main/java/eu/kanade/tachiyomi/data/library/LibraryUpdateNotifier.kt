@@ -61,6 +61,8 @@ class LibraryUpdateNotifier(private val context: Context) {
         BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
     }
 
+    private var lastProgressUpdate = 0L
+
     /**
      * Cached progress notification to avoid creating a lot.
      */
@@ -89,6 +91,7 @@ class LibraryUpdateNotifier(private val context: Context) {
      */
     @Synchronized
     fun showProgressNotification(manga: Manga, current: Int, total: Int) {
+        // Posting a promoted ongoing notification for every entry makes the notification shade stutter.
         val now = SystemClock.elapsedRealtime()
         if (current > 0 && current + 1 < total && now - lastProgressUpdate < PROGRESS_UPDATE_INTERVAL_MS) {
             return
@@ -355,6 +358,7 @@ class LibraryUpdateNotifier(private val context: Context) {
     /**
      * Cancels the progress notification.
      */
+    @Synchronized
     fun cancelProgressNotification() {
         lastProgressUpdate = 0L
         context.notificationManager.cancel(Notifications.ID_LIBRARY_PROGRESS)
@@ -380,7 +384,7 @@ class LibraryUpdateNotifier(private val context: Context) {
         private const val MAX_CHAPTERS = 5
         private const val TITLE_MAX_LEN = 45
         private const val ICON_SIZE = 192
-        private const val PROGRESS_UPDATE_INTERVAL_MS = 250L
+        private const val PROGRESS_UPDATE_INTERVAL_MS = 1000L
         const val HELP_SKIPPED_URL = "https://rokku-app.github.io/docs/faq/library#why-is-my-global-update-skipping-entries"
         const val HELP_WARNING_URL = "https://rokku-app.github.io/docs/faq/library#why-am-i-being-warned-about-bulk-updates-and-downloads"
     }

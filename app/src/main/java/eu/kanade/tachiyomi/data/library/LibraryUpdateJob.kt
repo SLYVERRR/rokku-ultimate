@@ -28,6 +28,7 @@ import eu.kanade.tachiyomi.data.database.models.prepareCoverUpdate
 import eu.kanade.tachiyomi.data.download.DownloadJob
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.notification.Notifications
+import eu.kanade.tachiyomi.data.preference.CANCELLED_STATUSES
 import eu.kanade.tachiyomi.data.preference.DEVICE_BATTERY_NOT_LOW
 import eu.kanade.tachiyomi.data.preference.DEVICE_CHARGING
 import eu.kanade.tachiyomi.data.preference.DEVICE_ONLY_ON_WIFI
@@ -48,7 +49,9 @@ import eu.kanade.tachiyomi.source.SourceManager
 import eu.kanade.tachiyomi.source.UnmeteredSource
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.UpdateStrategy
+import eu.kanade.tachiyomi.source.model.safeMemo
 import eu.kanade.tachiyomi.source.online.HttpSource
+import eu.kanade.tachiyomi.util.chapter.filterAutoDownloadsByScanlatorPriority
 import eu.kanade.tachiyomi.util.chapter.syncChaptersWithSource
 import eu.kanade.tachiyomi.util.chapter.syncChaptersWithTrackServiceTwoWay
 import eu.kanade.tachiyomi.util.isLocal
@@ -59,6 +62,7 @@ import eu.kanade.tachiyomi.util.system.createFileInCacheDir
 import eu.kanade.tachiyomi.util.system.e
 import eu.kanade.tachiyomi.util.system.isConnectedToWifi
 import eu.kanade.tachiyomi.util.system.localeContext
+import eu.kanade.tachiyomi.util.system.logBackgroundJob
 import eu.kanade.tachiyomi.util.system.tryToSetForeground
 import eu.kanade.tachiyomi.util.system.withIOContext
 import kotlinx.coroutines.CoroutineScope
@@ -92,8 +96,10 @@ import yokai.domain.chapter.interactor.GetChapter
 import yokai.domain.library.LibraryPreferences
 import yokai.domain.libraryUpdateError.LibraryUpdateErrorRepository
 import yokai.domain.manga.interactor.GetLibraryManga
+import yokai.domain.manga.interactor.GetManga
 import yokai.domain.manga.interactor.InvalidateRelatedMangaCache
 import yokai.domain.manga.interactor.UpdateManga
+import yokai.domain.manga.models.MangaUpdate
 import yokai.domain.manga.models.cover
 import yokai.domain.manga.services.FetchInterval
 import yokai.domain.track.interactor.GetTrack
@@ -103,8 +109,11 @@ import yokai.util.lang.getString
 import java.io.File
 import java.io.IOException
 import java.lang.ref.WeakReference
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Collections
@@ -133,6 +142,7 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
     private val mangaShortcutManager: MangaShortcutManager = Injekt.get()
     private val libraryUpdateErrorRepository: LibraryUpdateErrorRepository = Injekt.get()
     private val getLibraryManga: GetLibraryManga = Injekt.get()
+    private val getManga: GetManga = Injekt.get()
     private val updateManga: UpdateManga = Injekt.get()
     private val invalidateRelatedMangaCache: InvalidateRelatedMangaCache = Injekt.get()
     private val getTrack: GetTrack = Injekt.get()
@@ -173,7 +183,7 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
 
     override suspend fun doWork(): Result {
         try {
-            return performWork()
+            return logBackgroundJob("Library update", "auto=${tags.contains(WORK_NAME_AUTO)}") { performWork() }
         } finally {
             // A custom time-of-day schedule is a self-rescheduling chain of OneTimeWorkRequests
             // (see setupTask()), not a WorkManager PeriodicWorkRequest - unlike the periodic case,
@@ -226,6 +236,7 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                 getMangaToUpdate()
             }
             ).sortedBy { it.manga.title }
+        Logger.i { "Library update target=$target entries=${mangaList.size}" }
 
         return withIOContext {
             try {
@@ -326,12 +337,13 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                                         )
                                         ensureActive()
                                         val networkManga = try {
+                                            getManga.loadDetails(manga.manga)
                                             source.getMangaUpdate(
                                                 manga = manga.manga.copy(),
                                                 chapters = emptyList(),
                                                 fetchDetails = true,
                                                 fetchChapters = false,
-                                            ).manga
+                                            ).manga()
                                         } catch (e: java.lang.Exception) {
                                             Logger.e(e)
                                             null
@@ -356,6 +368,13 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
             }
         asyncList.awaitAll()
         notifier.cancelProgressNotification()
+    }
+
+    private suspend fun saveMemo(manga: LibraryManga, networkManga: SManga) {
+        val memo = networkManga.safeMemo()
+        if (memo == manga.manga.memo) return
+        manga.manga.memo = memo
+        updateManga.await(MangaUpdate(manga.manga.id!!, memo = memo))
     }
 
     /**
@@ -699,80 +718,71 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
             var hasDownloads = false
             ensureActive()
             notifier.showProgressNotification(manga.manga, progress, mangaToUpdate.size)
-            val fetchDetailsToo = preferences.refreshCoversToo().get()
-            val alreadyFetchedDetails = fetchDetailsToo && !manga.manga.initialized
-            // Avoid issuing a second full HTTP request for manga details on every unchanged
-            // entry during chapter checks. Sources that bundle details with chapters still
-            // return them in mangaUpdate.manga; otherwise details/covers are only fetched when
-            // new chapters arrive or the manga was never initialized.
+            val saveDetails = preferences.refreshCoversToo().get()
+            val savedChapters = getChapter.awaitAll(manga.manga.id!!, false).sortedBy { it.source_order }
+            // Details are always requested because extensions keep their own state in the manga's memo, which
+            // has to be saved even when the user keeps the metadata as it is
+            getManga.loadDetails(manga.manga)
             val mangaUpdate = try {
                 withTimeout(PER_MANGA_UPDATE_TIMEOUT_MS) {
-                    source.getMangaUpdate(
-                        manga = manga.manga.copy(),
-                        chapters = getChapter.awaitAll(manga.manga.id!!, false).sortedBy { it.source_order },
-                        fetchDetails = alreadyFetchedDetails,
-                        fetchChapters = true,
-                    )
+                    try {
+                        source.getMangaUpdate(manga.manga.copy(), savedChapters, fetchDetails = true, fetchChapters = true)
+                    } catch (e: Exception) {
+                        // Without the setting the details used not to be requested at all, so a failing details
+                        // request mustn't cost those users their chapter update
+                        if (saveDetails || e is CancellationException || e.isSourceUnreachable()) throw e
+                        Logger.w(e) { "Failed fetching details for ${manga.manga.title}, updating chapters only" }
+                        source.getMangaUpdate(manga.manga.copy(), savedChapters, fetchDetails = false, fetchChapters = true)
+                    }
                 }
             } catch (_: TimeoutCancellationException) {
                 throw SocketTimeoutException("Timed out updating ${manga.manga.title}")
             }
+            val (networkManga, fetchedChapters) = coroutineScope {
+                val chapters = async { mangaUpdate.chapters() }
+                val details = try {
+                    mangaUpdate.manga()
+                } catch (e: Exception) {
+                    if (saveDetails || e is CancellationException || e.isSourceUnreachable()) throw e
+                    Logger.w(e) { "Failed fetching details for ${manga.manga.title}, updating chapters only" }
+                    null
+                }
+                details to chapters.await()
+            }
             // Applied before chapters are synced, matching Mihon's UpdateMangaFromRemote
-            // (awaitUpdateFromSource runs before syncChaptersWithSource). Some sources return
-            // updated manga details in the same response as chapters (e.g. when both are
-            // scraped from the same page), regardless of whether details were explicitly
-            // requested - persist them instead of dropping them on the floor.
-            mangaUpdate.manga?.let {
-                applyMangaDetailsUpdate(
-                    manga = manga,
-                    networkManga = it,
-                    source = source,
-                    forceRefreshCover = false,
-                    allowCoverFetch = fetchDetailsToo,
-                    checkSameUrlCover = false,
-                    asyncCoverFetch = true,
-                )
+            // (awaitUpdateFromSource runs before syncChaptersWithSource).
+            if (networkManga != null) {
+                if (saveDetails) {
+                    applyMangaDetailsUpdate(
+                        manga = manga,
+                        networkManga = networkManga,
+                        source = source,
+                        forceRefreshCover = false,
+                        allowCoverFetch = true,
+                        checkSameUrlCover = false,
+                        asyncCoverFetch = true,
+                    )
+                } else {
+                    saveMemo(manga, networkManga)
+                }
             }
 
-            val fetchedChapters = mangaUpdate.chapters
-
             if (fetchedChapters.isNotEmpty()) {
-                val newChapters = syncChaptersWithSource(fetchedChapters, manga.manga, source)
+                val newChapters = syncChaptersWithSource(fetchedChapters, manga.manga, source, refreshCounts = false)
                 // A chapter the source re-released under a new url comes back already read when
                 // "mark duplicate read chapters as read" is on. Downloading it again and listing
                 // it as an update would undo the point of that setting.
                 val unreadNewChapters = newChapters.first.filterNot { it.read }
                 if (unreadNewChapters.isNotEmpty()) {
-                    if (fetchDetailsToo && !alreadyFetchedDetails) {
-                        try {
-                            val detailsUpdate = source.getMangaUpdate(
-                                manga = manga.manga.copy(),
-                                chapters = emptyList(),
-                                fetchDetails = true,
-                                fetchChapters = false,
-                            )
-                            detailsUpdate.manga?.let {
-                                applyMangaDetailsUpdate(
-                                    manga = manga,
-                                    networkManga = it,
-                                    source = source,
-                                    forceRefreshCover = false,
-                                    allowCoverFetch = true,
-                                    checkSameUrlCover = true,
-                                    asyncCoverFetch = true,
-                                )
-                            }
-                        } catch (e: Exception) {
-                            if (e is CancellationException) throw e
-                            Logger.w(e) { "Failed refreshing details for ${manga.manga.title}" }
-                        }
-                    }
                     if (shouldDownload) {
-                        downloadChapters(
+                        val toDownload = filterAutoDownloadsByScanlatorPriority(
                             manga.manga,
                             unreadNewChapters.sortedBy { it.chapter_number },
                         )
-                        hasDownloads = true
+                        if (toDownload.isNotEmpty()) {
+                            downloadChapters(manga.manga, toDownload)
+                            hasDownloads = true
+                        }
                     }
                     newUpdates[manga] =
                         unreadNewChapters.sortedBy { it.chapter_number }.toTypedArray()
@@ -798,17 +808,17 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
             } else {
                 UpdateOutcome.SUCCESS
             }
-        } catch (e: Exception) {
-            if (e !is CancellationException) {
-                failedUpdates[manga.manga] = e.message
-                Logger.e { "Failed updating: ${manga.manga.title}: $e" }
-                return@coroutineScope if (isSourceWideFailure(e)) {
-                    UpdateOutcome.SourceError(e.message)
-                } else {
-                    UpdateOutcome.MANGA_ERROR
-                }
+        } catch (e: OutOfMemoryError) {
+            throw e
+        } catch (e: Throwable) {
+            if (e is CancellationException) return@coroutineScope UpdateOutcome.MANGA_ERROR
+            failedUpdates[manga.manga] = e.message ?: e::class.simpleName
+            Logger.e { "Failed updating: ${manga.manga.title}: $e" }
+            return@coroutineScope if (e.isSourceUnreachable() || isSourceWideFailure(e)) {
+                UpdateOutcome.SourceError(e.message ?: e::class.simpleName)
+            } else {
+                UpdateOutcome.MANGA_ERROR
             }
-            return@coroutineScope UpdateOutcome.MANGA_ERROR
         }
     }
 
@@ -843,7 +853,7 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                     skippedUpdates[manga.manga] = context.getString(MR.strings.skipped_reason_completed)
                 }
 
-                MANGA_CANCELLED in restrictions && manga.manga.status == SManga.CANCELLED -> {
+                MANGA_CANCELLED in restrictions && manga.manga.status in CANCELLED_STATUSES -> {
                     skippedUpdates[manga.manga] = context.getString(MR.strings.skipped_reason_cancelled)
                 }
 
@@ -1028,6 +1038,12 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         private const val MANGA_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 60
         private const val SOURCE_FAILURE_CIRCUIT_BREAKER_THRESHOLD = 3
         private const val PER_MANGA_UPDATE_TIMEOUT_MS = 45_000L
+
+        /**
+         * After this many entries in a row fail because their source can't be reached, the rest of that source is
+         * skipped for this update instead of each waiting for its own network timeout.
+         */
+        private const val SOURCE_UNREACHABLE_THRESHOLD = 3
 
         /**
          * Key for category to update.
@@ -1224,5 +1240,17 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                     }
                 }
         }
+    }
+}
+
+/**
+ * Whether this failure means the source itself is down or refusing requests, rather than something wrong with one
+ * entry: no connection, a timeout, rate limiting or a server error.
+ */
+internal fun Throwable.isSourceUnreachable(): Boolean = generateSequence(this) { it.cause }.any {
+    when (it) {
+        is HttpException -> it.code == 429 || it.code in 500..599
+        is UnknownHostException, is ConnectException, is NoRouteToHostException, is SocketTimeoutException -> true
+        else -> false
     }
 }

@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.domain.manga.models
 
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.safeMemo
+import yokai.domain.manga.models.MangaDetails
 import yokai.domain.manga.models.MangaUpdate
 import java.util.Locale
 
@@ -39,6 +40,9 @@ interface Manga : SManga {
 
     /** Epoch milliseconds of the next expected release, 0 while unknown. */
     var next_update: Long
+
+    /** Null until loaded, since most screens don't need them. An update leaves the stored ones alone while null. */
+    var details: MangaDetails?
 
     @Deprecated("Use ogTitle directly instead", ReplaceWith("ogTitle"))
     val originalTitle: String
@@ -85,6 +89,8 @@ interface Manga : SManga {
         update_strategy = other.update_strategy
 
         memo = other.safeMemo()
+
+        details = if (other is Manga) other.details ?: details else MangaDetails.of(other)
 
         if (!initialized) {
             initialized = other.initialized
@@ -191,6 +197,10 @@ interface Manga : SManga {
         get() = chapter_flags and CHAPTER_DISPLAY_MASK
         set(mode) = setChapterFlags(mode, CHAPTER_DISPLAY_MASK)
 
+    var showChapterThumbnails: Boolean
+        get() = chapter_flags and CHAPTER_THUMBNAIL_MASK != 0
+        set(show) = setChapterFlags(if (show) CHAPTER_THUMBNAIL_MASK else 0, CHAPTER_THUMBNAIL_MASK)
+
     var readFilter: Int
         get() = chapter_flags and CHAPTER_READ_MASK
         set(filter) = setChapterFlags(filter, CHAPTER_READ_MASK)
@@ -228,6 +238,7 @@ interface Manga : SManga {
             dateAdded = date_added,
             updateStrategy = update_strategy,
             memo = memo,
+            details = details,
         )
     }
 
@@ -266,6 +277,9 @@ interface Manga : SManga {
         const val CHAPTER_DISPLAY_NAME = 0x00000000
         const val CHAPTER_DISPLAY_NUMBER = 0x00100000
         const val CHAPTER_DISPLAY_MASK = 0x00100000
+
+        // Same bit as Mihon, which backups share
+        const val CHAPTER_THUMBNAIL_MASK = 0x00200000
 
         const val TYPE_MANGA = 1
         const val TYPE_MANHWA = 2

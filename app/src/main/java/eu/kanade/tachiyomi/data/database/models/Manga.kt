@@ -41,6 +41,8 @@ fun Manga.bookmarkedFilter(preferences: PreferencesHelper): Int =
     if (usesLocalFilter) bookmarkedFilter else preferences.filterChapterByBookmarked().get()
 fun Manga.hideChapterTitle(preferences: PreferencesHelper): Boolean =
     if (usesLocalFilter) hideChapterTitles else preferences.hideChapterTitlesByDefault().get()
+fun Manga.showChapterThumbnails(preferences: PreferencesHelper): Boolean =
+    if (usesLocalFilter) showChapterThumbnails else preferences.showChapterThumbnailsByDefault().get()
 
 fun Manga.seriesType(context: Context, sourceManager: SourceManager? = null): String {
     return context.getString(
@@ -97,6 +99,13 @@ fun Manga.seriesType(
  * read types
  */
 fun Manga.defaultReaderType(): Int {
+    details?.readingMode?.let {
+        return when (it) {
+            SManga.ReadingMode.RightToLeft -> ReadingModeType.RIGHT_TO_LEFT
+            SManga.ReadingMode.LeftToRight -> ReadingModeType.LEFT_TO_RIGHT
+            SManga.ReadingMode.LongStrip -> ReadingModeType.LONG_STRIP
+        }.flagValue
+    }
     val sourceName = Injekt.get<SourceManager>().getOrStub(source).name
     val currentTags = genre?.split(",")?.map { it.trim().lowercase(Locale.US) } ?: emptyList()
     return if (currentTags.any { tag ->

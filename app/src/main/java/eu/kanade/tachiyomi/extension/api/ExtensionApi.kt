@@ -12,6 +12,7 @@ import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.parseAs
 import eu.kanade.tachiyomi.util.system.withIOContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -21,22 +22,18 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.okio.decodeFromBufferedSource
 import kotlinx.serialization.protobuf.ProtoBuf
 import okio.BufferedSource
-import okio.buffer
-import okio.gzip
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import yokai.domain.extension.repo.interactor.GetExtensionRepo
 import yokai.domain.extension.repo.interactor.UpdateExtensionRepo
 import yokai.domain.extension.repo.model.ExtensionRepo
-import yokai.domain.extension.repo.service.ExtensionRepoService
 
 internal class ExtensionApi {
 
     private val networkService: NetworkHelper by injectLazy()
     private val getExtensionRepo: GetExtensionRepo by injectLazy()
     private val updateExtensionRepo: UpdateExtensionRepo by injectLazy()
-    private val extensionRepoService by lazy { ExtensionRepoService(networkService.client) }
 
     suspend fun findExtensions(): List<Extension.Available> {
         return withIOContext {
@@ -47,67 +44,51 @@ internal class ExtensionApi {
         }
     }
 
-    private suspend fun getExtensions(
-        repo: ExtensionRepo,
-    ): List<Extension.Available> {
-        val repoBaseUrl = repo.baseUrl
-        return try {
-            val indexV2Url = extensionRepoService.fetchIndexV2Url(repoBaseUrl)
-            val storeExtensions = indexV2Url?.let { fetchStoreExtensions(it, repoBaseUrl) }
-            (storeExtensions ?: fetchLegacyExtensions(repoBaseUrl))
-                .filter { it.libVersion in ExtensionLoader.SUPPORTED_LIB_VERSIONS }
-        } catch (e: Throwable) {
-            // Handled: this repo just contributes no extensions this refresh. A dead or
-            // misconfigured repo (404, HTML, timeout) is not a Rokku bug.
-            Logger.w(e) { "Failed to get extensions from $repoBaseUrl" }
-            emptyList()
-        }
+    private suspend fun getExtensions(repo: ExtensionRepo): List<Extension.Available> {
+        val current = if (repo.indexUrl == null) updateExtensionRepo.await(repo) ?: repo else repo
+        val extensions = fetchExtensionsOrNull(current)
+            // The saved index may have moved, as Keiyoushi's did when it dropped repo.json
+            ?: updateExtensionRepo.await(current)
+                ?.takeIf { it.indexUrl != current.indexUrl || it.isLegacy != current.isLegacy }
+                ?.let { fetchExtensionsOrNull(it) }
+            ?: return emptyList()
+        return extensions.filter { it.libVersion in ExtensionLoader.SUPPORTED_LIB_VERSIONS }
     }
 
-    private suspend fun fetchLegacyExtensions(repoBaseUrl: String): List<Extension.Available> {
-        val response = networkService.client
-            .newCall(GET("$repoBaseUrl/index.min.json"))
-            .awaitSuccess()
-
-        return response
-            .parseAs<List<ExtensionJsonObject>>()
-            .toExtensions(repoBaseUrl)
-    }
-
-    /**
-     * Fetches the newer ExtensionStore index. The response can be the legacy JSON array (if
-     * [indexUrl] turned out not to be one after all), a JSON object, or protobuf; detected by
-     * peeking at the first byte, same as Mihon does. Returns null (falls back to the legacy
-     * index.min.json) if anything about this path fails.
-     */
-    @OptIn(ExperimentalSerializationApi::class)
-    private suspend fun fetchStoreExtensions(indexUrl: String, repoBaseUrl: String): List<Extension.Available>? {
+    private suspend fun fetchExtensionsOrNull(repo: ExtensionRepo): List<Extension.Available>? {
+        val indexUrl = repo.indexUrl ?: return null
+        val extensionListUrl = repo.extensionListUrl
         return try {
-            val store = networkService.client.newCall(GET(indexUrl)).awaitSuccess().body.source()
-                .decompressIfGzipped().use { source ->
-                    when (source.peek().readByte()) {
-                        // "[..." - somehow still the legacy array despite index_v2 being set
-                        0x5B.toByte() -> return fetchLegacyExtensions(repoBaseUrl)
-
-                        // "{..."
-                        0x7B.toByte() -> Injekt.get<Json>().decodeFromBufferedSource<NetworkExtensionStore>(source)
-
-                        else -> Injekt.get<ProtoBuf>().decodeFromByteArray<NetworkExtensionStore>(
-                            source.readByteArray(),
-                        )
-                    }
-                }
-
-            val extensionList = store.extensionList
-                ?: store.extensionListUrl?.let { fetchExtensionList(it) }
-                ?: return null
-
-            extensionList.toExtensions(repoBaseUrl)
+            when {
+                extensionListUrl != null -> fetchExtensionList(extensionListUrl).toExtensions(repo.baseUrl)
+                repo.isLegacy -> fetchLegacyExtensions(indexUrl.removeSuffix("/$REPO_JSON_FILE"), repo.baseUrl)
+                else -> fetchStoreExtensions(indexUrl, repo.baseUrl)
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
-            // Handled: caller falls back to the legacy index.
-            Logger.w(e) { "Failed to get store extensions from $indexUrl" }
+            // A dead or misconfigured repo (404, HTML, timeout) is not a Rokku bug
+            Logger.w(e) { "Failed to get extensions from $indexUrl" }
             null
         }
+    }
+
+    private suspend fun fetchLegacyExtensions(indexBaseUrl: String, repoUrl: String): List<Extension.Available> {
+        return networkService.client
+            .newCall(GET("$indexBaseUrl/$LEGACY_INDEX_FILE"))
+            .awaitSuccess()
+            .parseAs<List<ExtensionJsonObject>>()
+            .toExtensions(repoUrl)
+    }
+
+    private suspend fun fetchStoreExtensions(indexUrl: String, repoUrl: String): List<Extension.Available> {
+        val store = networkService.client.newCall(GET(indexUrl)).awaitSuccess().body.source()
+            .decompressIfGzipped().use { it.decodeExtensionStore() }
+            ?: error("$indexUrl is a legacy index, not a store")
+        val extensionList = store.extensionList
+            ?: store.extensionListUrl?.let { fetchExtensionList(it) }
+            ?: error("$indexUrl has no extension list")
+        return extensionList.toExtensions(repoUrl)
     }
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -125,17 +106,6 @@ internal class ExtensionApi {
                     )
                 }
             }
-    }
-
-    private fun BufferedSource.decompressIfGzipped(): BufferedSource {
-        val isGzip = peek().use { peeked ->
-            try {
-                peeked.readShort().toInt() == 0x1f8b
-            } catch (_: Exception) {
-                false
-            }
-        }
-        return if (isGzip) gzip().buffer() else this
     }
 
     suspend fun checkForUpdates(context: Context, prefetchedExtensions: List<Extension.Available>? = null): List<Extension.Available> {

@@ -39,6 +39,7 @@ import android.view.animation.AnimationUtils
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
@@ -70,6 +71,7 @@ import androidx.vectordrawable.graphics.drawable.AnimatedVectorDrawableCompat
 import androidx.window.layout.DisplayFeature
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
+import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import co.touchlab.kermit.Logger
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
@@ -84,7 +86,6 @@ import eu.kanade.domain.sync.SyncPreferences
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.preference.toggle
-import eu.kanade.tachiyomi.data.coil.TachiyomiImageDecoder
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.ReaderData
 import eu.kanade.tachiyomi.data.database.models.Chapter
@@ -117,6 +118,8 @@ import eu.kanade.tachiyomi.ui.reader.viewer.pager.L2RPagerViewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerViewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.R2LPagerViewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.VerticalPagerViewer
+import eu.kanade.tachiyomi.ui.reader.viewer.webgpu.WebGpuViewer
+import eu.kanade.tachiyomi.ui.reader.viewer.webgpu.WebGpuViewerContinuous
 import eu.kanade.tachiyomi.ui.reader.viewer.webtoon.WebtoonViewer
 import eu.kanade.tachiyomi.ui.security.SecureActivityDelegate
 import eu.kanade.tachiyomi.ui.webview.WebViewActivity
@@ -158,6 +161,7 @@ import eu.kanade.tachiyomi.widget.doOnEnd
 import eu.kanade.tachiyomi.widget.doOnStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -183,12 +187,12 @@ import yokai.util.lang.getString
 import java.io.ByteArrayOutputStream
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
-import kotlin.time.Duration.Companion.seconds
 import java.util.Collections
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.seconds
 import android.R as AR
 
 /**
@@ -216,11 +220,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
     var isAutoScroll = false
         private set
 
-    private var autoScrollJob: Job? = null
-
-    /**
-     * Whether the menu should stay visible.
-     */
+    private var customAutoScrollJob: Job? = null
     private var menuTemporarilyVisible = false
 
     private var coroutine: Job? = null
@@ -275,11 +275,20 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
             (viewer as? PagerViewer)?.config?.hingeGapSize = value
         }
 
+    private var autoScrollJob: Job? = null
+    private val isAutoScrolling get() = autoScrollJob?.isActive == true
+
+    /** Set while the touch that stopped auto scrolling is still down, so it doesn't also turn a page. */
+    private var isSwallowingAutoScrollStopTouch = false
+    private var autoScrollToast: Toast? = null
+
     private val readerPreferences: ReaderPreferences by injectLazy()
     private val basePreferences: BasePreferences by injectLazy()
 
     private val connectionsPreferences: ConnectionsPreferences by injectLazy()
     companion object {
+        // Once a process: whether the device supports WebGPU does not change while it runs.
+        private var highQualityRendererWarned = false
 
         private const val PAGE_FLASH_WHITE = 1
         private const val PAGE_FLASH_BLACK = 2
@@ -535,8 +544,10 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
      */
     override fun onDestroy() {
         super.onDestroy()
-        autoScrollJob?.cancel()
+        customAutoScrollJob?.cancel()
         isAutoScroll = false
+        stopAutoScroll()
+        if (WebGpuRenderer.onDeviceLost === onHighQualityRendererLost) WebGpuRenderer.onDeviceLost = null
         viewer?.destroy()
         binding.chaptersSheet.chaptersBottomSheet.adapter = null
         viewer = null
@@ -633,7 +644,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
             val icon = ContextCompat.getDrawable(
                 this,
                 if ((!config.shiftDoublePage).xor(
-                        viewer is R2LPagerViewer,
+                        viewer?.isRightToLeft == true,
                     )
                 ) {
                     R.drawable.ic_page_previous_outline_24dp
@@ -678,7 +689,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         with(binding.readerNav) {
             listOf(leftPageText, rightPageText).forEach {
                 it.updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                    val isCurrent = (viewer is R2LPagerViewer && !binding.readerNav.pageSeekbar.isVertical).xor(
+                    val isCurrent = (viewer?.isRightToLeft == true && !binding.readerNav.pageSeekbar.isVertical).xor(
                         it === leftPageText,
                     )
                     width = if (isDoublePage && isCurrent) 48.spToPx else 32.spToPx
@@ -699,7 +710,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
 
     private fun updateNavBarOrientation(vertical: Boolean) {
         // R2L only flips left/right when horizontal (rotation already handles vertical's value direction); re-swap if this call changes that.
-        val flipChanged = viewer is R2LPagerViewer && binding.readerNav.pageSeekbar.isVertical != vertical
+        val flipChanged = viewer?.isRightToLeft == true && binding.readerNav.pageSeekbar.isVertical != vertical
         val orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         val dockLeft = preferences.readerVerticalSeekbarDockLeft().get()
         with(binding.readerNav) {
@@ -711,7 +722,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
                 if (vertical) {
                     dockLeft
                 } else {
-                    viewer is R2LPagerViewer
+                    viewer?.isRightToLeft == true
                 }
             leftChapter.rotation = if (vertical) 90f else 0f
             rightChapter.rotation = if (vertical) 90f else 0f
@@ -747,6 +758,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
                 anchorGravity = Gravity.TOP
             }
         }
+        updateAutoScrollControlsLayout()
         if (vertical) {
             binding.readerNav.root.updatePaddingRelative(2.dpToPx, 12.dpToPx, 2.dpToPx, 12.dpToPx)
         } else {
@@ -773,6 +785,30 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
                 rightChapter.compatToolTipText = tooltip
             }
         }
+    }
+
+    /**
+     * Places the auto scroll controls above the end of the chapter navigator, or across from it when it's vertical.
+     */
+    private fun updateAutoScrollControlsLayout() {
+        val vertical = binding.readerNav.pageSeekbar.isVertical
+        val dockLeft = preferences.readerVerticalSeekbarDockLeft().get()
+        val navParams = binding.navLayout.layoutParams as CoordinatorLayout.LayoutParams
+        binding.autoScrollControls.updateLayoutParams<CoordinatorLayout.LayoutParams> {
+            if (vertical) {
+                anchorId = R.id.chapters_sheet
+                anchorGravity = Gravity.TOP or if (dockLeft) Gravity.END else Gravity.START
+                gravity = Gravity.TOP or if (dockLeft) Gravity.START else Gravity.END
+            } else {
+                anchorId = R.id.nav_layout
+                anchorGravity = Gravity.TOP or Gravity.END
+                gravity = Gravity.TOP or Gravity.START
+            }
+        }
+        binding.autoScrollControls.updatePadding(
+            left = if (vertical) navParams.leftMargin else 0,
+            right = if (vertical) navParams.rightMargin else 0,
+        )
     }
 
     // root's height may not be measured yet on first call; a persistent layout listener retries this later.
@@ -884,7 +920,9 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
     fun toggleAutoScroll(enable: Boolean? = null) {
         val newState = enable ?: !isAutoScroll
         if (isAutoScroll == newState) return
+        if (newState) stopAutoScroll()
         isAutoScroll = newState
+        updateKeepScreenOn()
         invalidateOptionsMenu()
 
         val intervalFloat = readerPreferences.autoscrollInterval().get()
@@ -896,9 +934,9 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
             forceInterval = true,
         )
 
-        autoScrollJob?.cancel()
+        customAutoScrollJob?.cancel()
         if (newState && intervalFloat > 0) {
-            autoScrollJob = lifecycleScope.launch {
+            customAutoScrollJob = lifecycleScope.launch {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (isActive) {
                         val v = viewer
@@ -985,6 +1023,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
      * Dispatches a key event. If the viewer doesn't handle it, call the default implementation.
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP) stopAutoScroll()
         val handled = viewer?.handleKeyEvent(event) ?: false
         return handled || super.dispatchKeyEvent(event)
     }
@@ -992,7 +1031,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         when (keyCode) {
             KeyEvent.KEYCODE_N -> {
-                if (viewer is R2LPagerViewer && !binding.readerNav.pageSeekbar.isVertical) {
+                if (viewer?.isRightToLeft == true && !binding.readerNav.pageSeekbar.isVertical) {
                     binding.readerNav.leftChapter.performClick()
                 } else {
                     binding.readerNav.rightChapter.performClick()
@@ -1001,7 +1040,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
             }
 
             KeyEvent.KEYCODE_P -> {
-                if (viewer !is R2LPagerViewer && !binding.readerNav.pageSeekbar.isVertical) {
+                if (viewer?.isRightToLeft != true && !binding.readerNav.pageSeekbar.isVertical) {
                     binding.readerNav.leftChapter.performClick()
                 } else {
                     binding.readerNav.rightChapter.performClick()
@@ -1031,6 +1070,23 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
 
             else -> return super.onKeyUp(keyCode, event)
         }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            isSwallowingAutoScrollStopTouch = isAutoScrolling
+            if (isSwallowingAutoScrollStopTouch) {
+                stopAutoScroll()
+                binding.navigationOverlay.performClick()
+            }
+        }
+        if (isSwallowingAutoScrollStopTouch) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                isSwallowingAutoScrollStopTouch = false
+            }
+            return true
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     /**
@@ -1183,6 +1239,10 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         binding.readerNav.leftChapter.setOnClickListener { loadAdjacentChapter(false) }
         binding.readerNav.rightChapter.setOnClickListener { loadAdjacentChapter(true) }
 
+        binding.autoScrollFaster.setOnClickListener { changeAutoScrollInterval(-1) }
+        binding.autoScrollStart.setOnClickListener { startAutoScroll() }
+        binding.autoScrollSlower.setOnClickListener { changeAutoScrollInterval(1) }
+
         binding.touchView.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_DOWN) {
                 if (binding.chaptersSheet.chaptersBottomSheet.sheetBehavior.isExpanded()) {
@@ -1328,6 +1388,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
                 leftMargin = 12.dpToPx + max(systemInsets.left, cutOutInsets?.safeInsetLeft ?: 0)
                 rightMargin = 12.dpToPx + max(systemInsets.right, cutOutInsets?.safeInsetRight ?: 0)
             }
+            updateAutoScrollControlsLayout()
             binding.chaptersSheet.root.sheetBehavior?.peekHeight =
                 peek + insets.getBottomGestureInsets()
             binding.chaptersSheet.chapterRecycler.updatePaddingRelative(bottom = systemInsets.bottom)
@@ -1374,7 +1435,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         }
         isScrollingThroughPagesOrChapters = true
         lifecycleScope.launch {
-            val getNextChapter = (viewer is R2LPagerViewer && !binding.readerNav.pageSeekbar.isVertical).xor(
+            val getNextChapter = (viewer?.isRightToLeft == true && !binding.readerNav.pageSeekbar.isVertical).xor(
                 rightButton,
             )
             val adjChapter = viewModel.adjacentChapter(getNextChapter)
@@ -1503,7 +1564,11 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         val oldVisibility = menuVisible
         menuVisible = visible
         (viewer as? WebtoonViewer)?.setAutoScrollUiBlocked(visible)
-        if (visible) coroutine?.cancel()
+        if (visible) {
+            coroutine?.cancel()
+            // The end of the last chapter shows the menu too
+            stopAutoScroll()
+        }
         binding.viewerContainer.requestLayout()
         if (visible) {
             snackbar?.dismiss()
@@ -1550,6 +1615,38 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
             }
         }
         menuTemporarilyVisible = false
+        setAutoScrollControlsAlpha()
+    }
+
+    private val onHighQualityRendererLost: () -> Unit = {
+        runOnUiThread {
+            if (!isDestroyed && viewer is WebGpuViewer) {
+                highQualityRendererWarned = true
+                toast(MR.strings.webgpu_device_lost, Toast.LENGTH_LONG)
+                recreate()
+            }
+        }
+    }
+
+    // The library keeps a lost device for the rest of the process, which would leave the page black: the recreated
+    // reader finds the renderer unavailable and opens the standard viewer.
+    private fun watchHighQualityRenderer() {
+        WebGpuRenderer.onDeviceLost = onHighQualityRendererLost
+    }
+
+    private fun isHighQualityRendererAvailable(): Boolean {
+        val available = try {
+            WebGpuRenderer.isAvailable
+        } catch (e: LinkageError) {
+            Logger.e(e) { "High quality renderer failed to load" }
+            false
+        }
+        if (!available && !highQualityRendererWarned) {
+            Logger.w { "High quality renderer unavailable: ${runCatching { WebGpuRenderer.unavailableReason }.getOrNull()}" }
+            highQualityRendererWarned = true
+            toast(MR.strings.webgpu_unsupported, Toast.LENGTH_LONG)
+        }
+        return available
     }
 
     /**
@@ -1561,13 +1658,24 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         val prevViewer = viewer
         val noDefault = manga.viewer_flags == -1
         val mangaViewer = viewModel.getMangaReadingMode()
-        val newViewer = when (mangaViewer) {
-            ReadingModeType.LEFT_TO_RIGHT.flagValue -> L2RPagerViewer(this)
-            ReadingModeType.VERTICAL.flagValue -> VerticalPagerViewer(this)
-            ReadingModeType.LONG_STRIP.flagValue -> WebtoonViewer(this)
-            ReadingModeType.CONTINUOUS_VERTICAL.flagValue -> WebtoonViewer(this, hasMargins = true)
-            else -> R2LPagerViewer(this)
+        val newViewer = if (basePreferences.highQualityRenderer().get() && isHighQualityRendererAvailable()) {
+            when (mangaViewer) {
+                ReadingModeType.LEFT_TO_RIGHT.flagValue -> WebGpuViewer(this, isReversed = false, isVertical = false)
+                ReadingModeType.VERTICAL.flagValue -> WebGpuViewer(this, isReversed = false, isVertical = true)
+                ReadingModeType.LONG_STRIP.flagValue -> WebGpuViewerContinuous(this, useGap = false)
+                ReadingModeType.CONTINUOUS_VERTICAL.flagValue -> WebGpuViewerContinuous(this, useGap = true)
+                else -> WebGpuViewer(this, isReversed = true, isVertical = false)
+            }
+        } else {
+            when (mangaViewer) {
+                ReadingModeType.LEFT_TO_RIGHT.flagValue -> L2RPagerViewer(this)
+                ReadingModeType.VERTICAL.flagValue -> VerticalPagerViewer(this)
+                ReadingModeType.LONG_STRIP.flagValue -> WebtoonViewer(this)
+                ReadingModeType.CONTINUOUS_VERTICAL.flagValue -> WebtoonViewer(this, hasMargins = true)
+                else -> R2LPagerViewer(this)
+            }
         }
+        if (newViewer is WebGpuViewer) watchHighQualityRenderer()
 
         if (noDefault && viewModel.manga?.readingModeType!! > 0 &&
             viewModel.manga?.readingModeType!! != preferences.defaultReadingMode().get()
@@ -1618,7 +1726,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         }
         binding.viewerContainer.addView(newViewer.getView())
 
-        if (newViewer is R2LPagerViewer && !binding.readerNav.pageSeekbar.isVertical) {
+        if (newViewer.isRightToLeft && !binding.readerNav.pageSeekbar.isVertical) {
             binding.readerNav.leftChapter.compatToolTipText = getString(MR.strings.next_chapter)
             binding.readerNav.rightChapter.compatToolTipText = getString(MR.strings.previous_chapter)
         } else {
@@ -1634,7 +1742,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
             lastShiftDoubleState?.let { newViewer.config.shiftDoublePage = it }
         }
 
-        binding.navigationOverlay.isLTR = viewer !is R2LPagerViewer
+        binding.navigationOverlay.isLTR = viewer?.isRightToLeft != true
 
         supportActionBar?.title = manga.title
 
@@ -1643,7 +1751,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
                 val params = binding.navLayout.layoutParams as CoordinatorLayout.LayoutParams
                 params.anchorGravity == Gravity.TOP or Gravity.END
             } else {
-                newViewer is R2LPagerViewer
+                newViewer.isRightToLeft
             }
         reapplyVerticalSeekbarLayout()
 
@@ -1659,6 +1767,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
 
     override fun onPause() {
         viewModel.flushReadTimer()
+        stopAutoScroll()
         val syncPreferences = Injekt.get<SyncPreferences>()
         if (syncPreferences.isSyncEnabled()) {
             SyncDataJob.startNow(this, manual = false)
@@ -1766,7 +1875,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         if (viewerChapters.nextChapter == null && viewerChapters.prevChapter == null) {
             binding.readerNav.leftChapter.isVisible = false
             binding.readerNav.rightChapter.isVisible = false
-        } else if (viewer is R2LPagerViewer && !binding.readerNav.pageSeekbar.isVertical) {
+        } else if (viewer?.isRightToLeft == true && !binding.readerNav.pageSeekbar.isVertical) {
             binding.readerNav.leftChapter.alpha = if (viewerChapters.nextChapter != null) 1f else 0.5f
             binding.readerNav.rightChapter.alpha = if (viewerChapters.prevChapter != null) 1f else 0.5f
         } else {
@@ -1924,7 +2033,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
             }
         }
         binding.pageNumber.text = if (resources.isLTR) "$currentPage/$totalPages" else "$totalPages/$currentPage"
-        if (viewer is R2LPagerViewer && !binding.readerNav.pageSeekbar.isVertical) {
+        if (viewer?.isRightToLeft == true && !binding.readerNav.pageSeekbar.isVertical) {
             binding.readerNav.rightPageText.text = currentPage
             binding.readerNav.leftPageText.text = totalPages
         } else {
@@ -2026,7 +2135,7 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
 
                 6, 7 -> extraPage?.let { secondPage ->
                     (viewer as? PagerViewer)?.let { viewer ->
-                        val isLTR = (viewer !is R2LPagerViewer).xor(viewer.config.invertDoublePages)
+                        val isLTR = (!viewer.isRightToLeft).xor(viewer.config.invertDoublePages)
                         val bg = ThemeUtil.readerBackgroundColor(viewer.config.readerTheme)
                         if (item == 6) {
                             viewModel.shareImages(page, secondPage, isLTR, bg)
@@ -2051,6 +2160,74 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         lifecycleScope.launch {
             viewModel.preloadChapter(chapter)
         }
+    }
+
+    private fun startAutoScroll() {
+        toggleAutoScroll(false)
+        autoScrollJob?.cancel()
+        autoScrollJob = lifecycleScope.launch { runAutoScroll() }
+        updateKeepScreenOn()
+        hideMenu()
+    }
+
+    private fun stopAutoScroll() {
+        if (autoScrollJob == null) return
+        autoScrollJob?.cancel()
+        autoScrollJob = null
+        updateKeepScreenOn()
+    }
+
+    /**
+     * Scrolls a screen's height, or turns a page, every [ReaderPreferences.autoScrollInterval] seconds.
+     */
+    private suspend fun runAutoScroll() {
+        val currentViewer = viewer ?: return
+        val interval = readerPreferences.autoScrollInterval().get()
+        if (!currentViewer.isScrollable) {
+            while (true) {
+                delay(interval.seconds)
+                currentViewer.moveToNext()
+            }
+        }
+        // Each frame scrolls by how long it took, so the speed holds at any refresh rate
+        var lastFrame = awaitFrame()
+        while (true) {
+            val frame = awaitFrame()
+            val seconds = (frame - lastFrame) / NANOS_PER_SECOND
+            currentViewer.scrollBy(binding.viewerContainer.height * seconds / interval)
+            lastFrame = frame
+        }
+    }
+
+    private fun changeAutoScrollInterval(by: Int) {
+        val interval = (readerPreferences.autoScrollInterval().get() + by)
+            .coerceIn(ReaderPreferences.AUTO_SCROLL_INTERVALS)
+        readerPreferences.autoScrollInterval().set(interval)
+        val text = if (viewer?.isScrollable == true) {
+            MR.plurals.auto_scroll_interval
+        } else {
+            MR.plurals.auto_flip_interval
+        }
+        autoScrollToast?.cancel()
+        autoScrollToast = Toast.makeText(this, getString(text, interval, interval), Toast.LENGTH_SHORT)
+            .also { it.show() }
+    }
+
+    private fun updateKeepScreenOn() {
+        if (preferences.keepScreenOn().get() || isAutoScrolling || isAutoScroll) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    /**
+     * Shows the auto scroll controls with the menu when enabled, at the given [alpha], which follows the chapter
+     * navigator as the chapters sheet moves.
+     */
+    fun setAutoScrollControlsAlpha(alpha: Float = binding.autoScrollControls.alpha) {
+        binding.autoScrollControls.alpha = alpha
+        binding.autoScrollControls.isVisible = readerPreferences.autoScroll().get() && menuVisible && alpha > 0f
     }
 
     /**
@@ -2410,11 +2587,11 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
                 }
                 .launchIn(scope)
 
-            basePreferences.displayProfile().changesIn(scope) { setDisplayProfile(it) }
-
             preferences.fullscreen().changesIn(scope) { setFullscreen() }
 
-            preferences.keepScreenOn().changesIn(scope) { setKeepScreenOn(it) }
+            preferences.keepScreenOn().changesIn(scope) { updateKeepScreenOn() }
+
+            readerPreferences.autoScroll().changesIn(scope) { setAutoScrollControlsAlpha() }
 
             preferences.customBrightness().changesIn(scope) { setCustomBrightness(it) }
 
@@ -2457,25 +2634,6 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         }
 
         /**
-         * Sets the display profile to [path].
-         */
-        private fun setDisplayProfile(path: String) {
-            val file = UniFile.fromUri(baseContext, path.toUri())
-            if (file != null && file.exists()) {
-                val inputStream = file.openInputStream()
-                val outputStream = ByteArrayOutputStream()
-                inputStream.use { input ->
-                    outputStream.use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                val data = outputStream.toByteArray()
-                SubsamplingScaleImageView.setDisplayProfile(data)
-                TachiyomiImageDecoder.displayProfile = data
-            }
-        }
-
-        /**
          * Sets the fullscreen reading mode (immersive)
          */
         fun setFullscreen() {
@@ -2483,17 +2641,6 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
             wic.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
             binding.root.rootWindowInsetsCompat?.let { setNavColor(it) }
             binding.root.requestApplyInsets()
-        }
-
-        /**
-         * Sets the keep screen on mode according to [enabled].
-         */
-        private fun setKeepScreenOn(enabled: Boolean) {
-            if (enabled) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            } else {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
         }
 
         /**
@@ -2594,3 +2741,5 @@ class ReaderActivity : BaseActivity<ReaderActivityBinding>() {
         }
     }
 }
+
+private const val NANOS_PER_SECOND = 1_000_000_000f

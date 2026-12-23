@@ -20,10 +20,12 @@ import eu.kanade.tachiyomi.data.database.models.bookmarkedFilter
 import eu.kanade.tachiyomi.data.database.models.chapterOrder
 import eu.kanade.tachiyomi.data.database.models.create
 import eu.kanade.tachiyomi.data.database.models.downloadedFilter
+import eu.kanade.tachiyomi.data.database.models.hideChapterTitle
 import eu.kanade.tachiyomi.data.database.models.prepareCoverUpdate
 import eu.kanade.tachiyomi.data.database.models.readFilter
 import eu.kanade.tachiyomi.data.database.models.removeCover
 import eu.kanade.tachiyomi.data.database.models.setCustomListsSet
+import eu.kanade.tachiyomi.data.database.models.showChapterThumbnails
 import eu.kanade.tachiyomi.data.database.models.sortDescending
 import eu.kanade.tachiyomi.data.database.models.updateCoverLastModified
 import eu.kanade.tachiyomi.data.download.DownloadManager
@@ -55,6 +57,8 @@ import eu.kanade.tachiyomi.ui.security.SecureActivityDelegate
 import eu.kanade.tachiyomi.util.chapter.ChapterFilter
 import eu.kanade.tachiyomi.util.chapter.ChapterSort
 import eu.kanade.tachiyomi.util.chapter.ChapterUtil
+import eu.kanade.tachiyomi.util.chapter.filterAutoDownloadsByScanlatorPriority
+import eu.kanade.tachiyomi.util.chapter.scanlatorKey
 import eu.kanade.tachiyomi.util.chapter.syncChaptersWithSource
 import eu.kanade.tachiyomi.util.chapter.syncChaptersWithTrackServiceTwoWay
 import eu.kanade.tachiyomi.util.chapter.updateTrackChapterMarkedAsRead
@@ -70,6 +74,7 @@ import eu.kanade.tachiyomi.util.system.launchIO
 import eu.kanade.tachiyomi.util.system.launchNonCancellableIO
 import eu.kanade.tachiyomi.util.system.launchNow
 import eu.kanade.tachiyomi.util.system.launchUI
+import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.system.w
 import eu.kanade.tachiyomi.util.system.withIOContext
 import eu.kanade.tachiyomi.util.system.withUIContext
@@ -79,6 +84,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
@@ -99,10 +105,12 @@ import yokai.domain.library.custom.model.CustomMangaInfo
 import yokai.domain.manga.interactor.GetExcludedScanlators
 import yokai.domain.manga.interactor.GetManga
 import yokai.domain.manga.interactor.GetRelatedMangaCache
+import yokai.domain.manga.interactor.GetScanlatorPriority
 import yokai.domain.manga.interactor.InsertManga
 import yokai.domain.manga.interactor.InvalidateRelatedMangaCache
 import yokai.domain.manga.interactor.SetExcludedScanlators
 import yokai.domain.manga.interactor.SetRelatedMangaCache
+import yokai.domain.manga.interactor.SetScanlatorPriority
 import yokai.domain.manga.interactor.UpdateManga
 import yokai.domain.manga.models.MangaUpdate
 import yokai.domain.manga.models.cover
@@ -118,6 +126,7 @@ import yokai.util.lang.getString
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.util.Locale
 
@@ -140,6 +149,8 @@ class MangaDetailsPresenter(
     private val updateManga: UpdateManga by injectLazy()
     private val setExcludedScanlators: SetExcludedScanlators by injectLazy()
     private val getExcludedScanlators: GetExcludedScanlators by injectLazy()
+    private val getScanlatorPriority: GetScanlatorPriority by injectLazy()
+    private val setScanlatorPriority: SetScanlatorPriority by injectLazy()
     private val sourcePreferences: SourcePreferences by injectLazy()
     private val uiPreferences: UiPreferences by injectLazy()
     private val getRelatedMangaCache: GetRelatedMangaCache by injectLazy()
@@ -207,6 +218,8 @@ class MangaDetailsPresenter(
     var allChapterScanlators: Set<String> = emptySet()
     var excludedScanlators: Set<String> = emptySet()
         private set
+    var scanlatorPriority: List<String> = emptyList()
+        private set
 
     var allCategories: List<Category> = emptyList()
         private set
@@ -219,6 +232,7 @@ class MangaDetailsPresenter(
 
         isLockedFromSearch = controller.shouldLockIfNeeded && SecureActivityDelegate.shouldBeLocked()
         if (!::manga.isInitialized || manga.description == null) runBlocking { refreshMangaFromDb() }
+        runBlocking { getManga.loadDetails(manga) }
         syncData()
 
         presenterScope.launchUI {
@@ -351,7 +365,9 @@ class MangaDetailsPresenter(
                     relatedMangaItem.mangas = results.toList()
                     withUIContext { view?.updateRelatedManga() }
                 }
-            } catch (e: Exception) {
+            } catch (e: OutOfMemoryError) {
+                throw e
+            } catch (e: Throwable) {
                 errors.add(e)
             } finally {
                 if (errors.isNotEmpty()) {
@@ -429,12 +445,13 @@ class MangaDetailsPresenter(
 
     private suspend fun getChapters(queue: List<Download> = downloadManager.queueState.value) {
         excludedScanlators = getExcludedScanlators.await(mangaId)
+        scanlatorPriority = getScanlatorPriority.await(mangaId)
         val chapters = getChapter.awaitAll(mangaId, isScanlatorFiltered()).map { it.toModel() }
         allChapters = if (!isScanlatorFiltered()) chapters else getChapter.awaitAll(mangaId, false).map { it.toModel() }
 
         // Find downloaded chapters
         setDownloadedChapters(chapters, queue)
-        allChapterScanlators = allChapters.mapNotNull { it.chapter.scanlator }.toSet()
+        allChapterScanlators = allChapters.map { it.chapter.scanlator.scanlatorKey() }.toSet()
 
         this.chapters = applyChapterFilters(chapters)
     }
@@ -592,6 +609,7 @@ class MangaDetailsPresenter(
 
     suspend fun refreshMangaFromDb(): Manga {
         val dbManga = getManga.awaitById(mangaId)!!
+        getManga.loadDetails(dbManga)
         setCurrentManga(dbManga)
         return dbManga
     }
@@ -603,6 +621,7 @@ class MangaDetailsPresenter(
     ) {
         if (!fetchDetails && !fetchChapters) return
         withIOContext {
+            if (fetchDetails) getManga.loadDetails(manga)
             val existingChapters = if (fetchChapters) {
                 // Extensions that keep state in their chapters (e.g. an incremental fetch cache)
                 // read it from the source's first chapter
@@ -620,12 +639,18 @@ class MangaDetailsPresenter(
                         fetchDetails = true,
                         fetchChapters = true,
                     )
-                    applyMangaDetailsUpdate(update.manga)
-                    applyChapterListUpdate(update.chapters, manualFetch)
+                    val (networkManga, networkChapters) = coroutineScope {
+                        val chapters = async { update.chapters() }
+                        update.manga() to chapters.await()
+                    }
+                    applyMangaDetailsUpdate(networkManga)
+                    applyChapterListUpdate(networkChapters, manualFetch)
                     return@withIOContext
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: OutOfMemoryError) {
+                    throw e
+                } catch (_: Throwable) {
                     // Fall through.
                 }
             }
@@ -637,11 +662,13 @@ class MangaDetailsPresenter(
                         chapters = emptyList(),
                         fetchDetails = true,
                         fetchChapters = false,
-                    ).manga
+                    ).manga()
                     applyMangaDetailsUpdate(networkManga)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Exception) {
+                } catch (e: OutOfMemoryError) {
+                    throw e
+                } catch (e: Throwable) {
                     if (e !is HttpException || e.code != 103) {
                         withUIContext {
                             view?.showError(trimException(e))
@@ -657,11 +684,13 @@ class MangaDetailsPresenter(
                         chapters = existingChapters,
                         fetchDetails = false,
                         fetchChapters = true,
-                    ).chapters
+                    ).chapters()
                     applyChapterListUpdate(networkChapters, manualFetch)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Exception) {
+                } catch (e: OutOfMemoryError) {
+                    throw e
+                } catch (e: Throwable) {
                     withUIContext {
                         view?.showError(trimException(e))
                     }
@@ -695,10 +724,10 @@ class MangaDetailsPresenter(
         val (added, removed) = syncChaptersWithSource(networkChapters, manga, source)
         if (added.isNotEmpty()) {
             if (manga.shouldDownloadNewChapters(preferences) && manualFetch) {
-                downloadChapters(
-                    added.sortedBy { it.chapter_number }
-                        .map { it.toModel() },
-                )
+                val toDownload = filterAutoDownloadsByScanlatorPriority(manga, added.sortedBy { it.chapter_number })
+                if (toDownload.isNotEmpty()) {
+                    downloadChapters(toDownload.map { it.toModel() })
+                }
             }
             view?.view?.context?.let { mangaShortcutManager.updateShortcuts(it) }
         }
@@ -745,7 +774,7 @@ class MangaDetailsPresenter(
         }
     }
 
-    private fun trimException(e: java.lang.Exception): String {
+    private fun trimException(e: Throwable): String {
         return (
             if (e !is SourceNotFoundException &&
                 e.message?.contains(": ") == true
@@ -850,7 +879,8 @@ class MangaDetailsPresenter(
             manga.readFilter == preferences.filterChapterByRead().get() &&
                 manga.downloadedFilter == preferences.filterChapterByDownloaded().get() &&
                 manga.bookmarkedFilter == preferences.filterChapterByBookmarked().get() &&
-                manga.hideChapterTitles == preferences.hideChapterTitlesByDefault().get()
+                manga.hideChapterTitles == preferences.hideChapterTitlesByDefault().get() &&
+                manga.showChapterThumbnails == preferences.showChapterThumbnailsByDefault().get()
             ) || !manga.usesLocalFilter
     }
 
@@ -882,6 +912,7 @@ class MangaDetailsPresenter(
             TriStateCheckBox.State.IGNORE -> Manga.CHAPTER_SHOW_NOT_BOOKMARKED
             else -> Manga.SHOW_ALL
         }
+        manga.showChapterThumbnails = manga.showChapterThumbnails(preferences)
         manga.setFilterToLocal()
         if (mangaFilterMatchesDefault()) {
             manga.setFilterToGlobal()
@@ -895,6 +926,7 @@ class MangaDetailsPresenter(
      */
     fun hideTitle(hide: Boolean) {
         manga.displayMode = if (hide) Manga.CHAPTER_DISPLAY_NUMBER else Manga.CHAPTER_DISPLAY_NAME
+        manga.showChapterThumbnails = manga.showChapterThumbnails(preferences)
         manga.setFilterToLocal()
         presenterScope.launchNonCancellableIO {
             updateManga.await(MangaUpdate(manga.id!!, chapterFlags = manga.chapter_flags))
@@ -903,6 +935,24 @@ class MangaDetailsPresenter(
             manga.setFilterToGlobal()
         }
         view?.refreshAdapter()
+    }
+
+    fun hasChapterThumbnails(): Boolean = allChapters.any { it.thumbnail != null }
+
+    fun showThumbnails(show: Boolean) {
+        if (!manga.usesLocalFilter) {
+            manga.readFilter = manga.readFilter(preferences)
+            manga.downloadedFilter = manga.downloadedFilter(preferences)
+            manga.bookmarkedFilter = manga.bookmarkedFilter(preferences)
+            manga.displayMode =
+                if (manga.hideChapterTitle(preferences)) Manga.CHAPTER_DISPLAY_NUMBER else Manga.CHAPTER_DISPLAY_NAME
+        }
+        manga.showChapterThumbnails = show
+        manga.setFilterToLocal()
+        if (mangaFilterMatchesDefault()) {
+            manga.setFilterToGlobal()
+        }
+        presenterScope.launchNonCancellableIO { asyncUpdateMangaAndChapters() }
     }
 
     fun resetFilterToDefault() {
@@ -937,6 +987,7 @@ class MangaDetailsPresenter(
             },
         )
         preferences.hideChapterTitlesByDefault().set(manga.hideChapterTitles)
+        preferences.showChapterThumbnailsByDefault().set(manga.showChapterThumbnails)
         manga.setFilterToGlobal()
         presenterScope.launchNonCancellableIO { asyncUpdateMangaAndChapters() }
     }
@@ -1003,6 +1054,13 @@ class MangaDetailsPresenter(
                 if (filteredScanlators.size == allChapterScanlators.size) emptySet() else filteredScanlators,
             )
             asyncUpdateMangaAndChapters(true)
+        }
+    }
+
+    fun setScanlatorPriority(scanlators: List<String>) {
+        scanlatorPriority = scanlators
+        presenterScope.launchNonCancellableIO {
+            setScanlatorPriority.await(mangaId, scanlators)
         }
     }
 
@@ -1141,9 +1199,14 @@ class MangaDetailsPresenter(
         if (uri != null) {
             editCoverWithStream(uri)
         } else if (resetCover) {
-            coverCache.deleteCustomCover(manga)
-            presenterScope.launchIO { manga.updateCoverLastModified() }
-            view?.setPaletteColor()
+            presenterScope.launchNonCancellableIO {
+                coverCache.deleteCustomCover(manga)
+                manga.updateCoverLastModified()
+                withUIContext {
+                    view?.setPaletteColor()
+                    view?.updateHeader()
+                }
+            }
         }
         view?.updateHeader()
     }
@@ -1161,7 +1224,25 @@ class MangaDetailsPresenter(
         return tags.toTypedArray()
     }
 
-    fun editCoverWithStream(uri: Uri): Boolean {
+    fun editCoverWithStream(uri: Uri) {
+        presenterScope.launchNonCancellableIO {
+            val updated = try {
+                saveCustomCover(uri)
+            } catch (e: IOException) {
+                Logger.e(e) { "Failed to update cover" }
+                withUIContext { view?.view?.context?.toast(MR.strings.failed_to_update_cover) }
+                false
+            }
+            if (!updated) return@launchNonCancellableIO
+            manga.updateCoverLastModified()
+            withUIContext {
+                view?.setPaletteColor()
+                view?.updateHeader()
+            }
+        }
+    }
+
+    private fun saveCustomCover(uri: Uri): Boolean {
         val inputStream = try {
             downloadManager.context.contentResolver.openInputStream(uri)
         } catch (e: FileNotFoundException) {
@@ -1173,20 +1254,12 @@ class MangaDetailsPresenter(
             Logger.e(e) { "Failed to open cover stream" }
             null
         } ?: return false
-        if (manga.isLocal()) {
-            LocalSource.updateCover(manga, inputStream)
-            presenterScope.launchNonCancellableIO { manga.updateCoverLastModified() }
-            view?.setPaletteColor()
-            return true
+        when {
+            manga.isLocal() -> LocalSource.updateCover(manga, inputStream)
+            manga.favorite -> coverCache.setCustomCoverToCache(manga, inputStream)
+            else -> return false
         }
-
-        if (manga.favorite) {
-            coverCache.setCustomCoverToCache(manga, inputStream)
-            presenterScope.launchNonCancellableIO { manga.updateCoverLastModified() }
-            view?.setPaletteColor()
-            return true
-        }
-        return false
+        return true
     }
 
     fun shareCover(): Uri? {

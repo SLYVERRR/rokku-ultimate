@@ -2,12 +2,14 @@ package yokai.core
 
 import eu.kanade.tachiyomi.data.backup.create.BackupCreateException
 import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.source.LocalChapterNotFoundException
 import eu.kanade.tachiyomi.source.SourceNotFoundException
 import eu.kanade.tachiyomi.ui.source.browse.NoResultsException
 import io.kotest.matchers.shouldBe
 import kotlinx.serialization.SerializationException
 import nl.adaptivity.xmlutil.serialization.XmlParsingException
 import org.junit.jupiter.api.Test
+import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -374,10 +376,64 @@ class CrashlyticsLogWriterTest {
     private class BrotliRuntimeException(message: String) : RuntimeException(message)
 
     @Test
+    fun `extension rate limits, paid chapters and webview net errors are ignored`() {
+        ignored(Exception("Too many requests, please try again in 3 seconds.")) shouldBe true
+        ignored(Exception("Too many requests")) shouldBe false
+        ignored(Exception("Эта глава платная. Используйте сайт, чтобы купить и прочитать ее.")) shouldBe true
+        ignored(IOException("net::ERR_NETWORK_CHANGED")) shouldBe true
+        ignored(IOException("net::ERR_NETWORK_CHANGED: extra")) shouldBe false
+        ignored(
+            SerializationException(
+                "Unexpected JSON token at offset 116: Expected start of the array '[', but had 'n' instead " +
+                    "at path: \$.data.comicInfo.items",
+            ),
+        ) shouldBe true
+        ignored(IllegalStateException("Could not decode split image region")) shouldBe true
+        ignored(
+            Exception(
+                "Keiyoushi Runtime isn't installed or didn't load. Install it from https://keiyoushi.github.io/runtime",
+            ),
+        ) shouldBe true
+    }
+
+    @Test
+    fun `dns over https and jmcomic server errors are ignored`() {
+        ignored(IOException("response: 502 ", IOException("response: 502 "))) shouldBe true
+        ignored(IOException("response: 503 Service Unavailable")) shouldBe true
+        ignored(IOException("response: 404 ")) shouldBe false
+        ignored(Exception("禁漫服务器异常，请稍后重试")) shouldBe true
+    }
+
+    @Test
     fun `real bugs are still reported`() {
         ignored(IOException("write failed: ENOSPC (No space left on device)")) shouldBe false
         ignored(IllegalStateException("ViewModel was cleared")) shouldBe false
         ignored(NullPointerException("Attempt to read from null array")) shouldBe false
         ignored(IndexOutOfBoundsException("Index -1 out of bounds for length 17")) shouldBe false
+    }
+
+    @Test
+    fun `an HTTP2 stream closed by the server mid-body is ignored, other EOFs are not`() {
+        val http2Eof = EOFException().apply {
+            stackTrace = arrayOf(
+                StackTraceElement("okhttp3.internal.http2.Http2Stream${'$'}FramingSource", "receive", "Http2Stream.kt", 494),
+            )
+        }
+        ignored(http2Eof) shouldBe true
+        ignored(EOFException()) shouldBe false
+        ignored(EOFException("End of input")) shouldBe false
+    }
+
+    @Test
+    fun `a missing local-library chapter file is ignored`() {
+        ignored(LocalChapterNotFoundException("Chapter not found")) shouldBe true
+        ignored(Exception("Chapter not found")) shouldBe false
+    }
+
+    @Test
+    fun `more extension and device outcomes from the 1_9_1 batch are ignored`() {
+        ignored(IOException("Глава платная. Расширение отправляет данные на удаленный сервер ExManga только при открытии глав покупаемой манги.")) shouldBe true
+        ignored(IllegalStateException("No images found on the mobile reader page")) shouldBe true
+        ignored(IllegalStateException("Failed to get external storage files directory")) shouldBe true
     }
 }

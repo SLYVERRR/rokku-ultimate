@@ -3,11 +3,15 @@ package yokai.data.chapter
 import co.touchlab.kermit.Logger
 import eu.kanade.tachiyomi.data.database.models.Chapter
 import eu.kanade.tachiyomi.data.database.models.MangaChapter
+import eu.kanade.tachiyomi.util.chapter.scanlatorKey
 import eu.kanade.tachiyomi.util.system.toInt
 import kotlinx.coroutines.flow.Flow
 import yokai.data.DatabaseHandler
 import yokai.data.memoAdapter
 import yokai.domain.chapter.ChapterRepository
+import yokai.domain.chapter.models.ChapterDetails
+import yokai.domain.chapter.models.ChapterDetails.Companion.code
+import yokai.domain.chapter.models.ChapterDetails.Companion.unlockAtMillis
 import yokai.domain.chapter.models.ChapterUpdate
 
 class ChapterRepositoryImpl(private val handler: DatabaseHandler) : ChapterRepository {
@@ -137,7 +141,7 @@ class ChapterRepositoryImpl(private val handler: DatabaseHandler) : ChapterRepos
                     mangaId = update.mangaId,
                     url = update.url,
                     name = update.name,
-                    scanlator = update.scanlator,
+                    scanlator = update.scanlator?.scanlatorKey(),
                     read = update.read,
                     bookmark = update.bookmark,
                     lastPageRead = update.lastPageRead,
@@ -148,6 +152,20 @@ class ChapterRepositoryImpl(private val handler: DatabaseHandler) : ChapterRepos
                     dateUpload = update.dateUpload,
                     memo = update.memo?.let(memoAdapter::encode),
                 )
+                update.details?.let { details ->
+                    chaptersQueries.updateDetails(
+                        chapterId = update.id,
+                        volume = details.volume,
+                        language = details.language,
+                        contentAccess = details.contentAccess.code,
+                        unlockAt = details.contentAccess.unlockAtMillis,
+                        note = details.note,
+                        thumbnailUrl = details.thumbnail?.url,
+                        thumbnailRatio = details.thumbnail?.aspectRatio,
+                        views = details.stats.views,
+                        likes = details.stats.likes,
+                    )
+                }
             }
         }
     }
@@ -155,12 +173,13 @@ class ChapterRepositoryImpl(private val handler: DatabaseHandler) : ChapterRepos
     override suspend fun insert(chapter: Chapter): Long? {
         if (chapter.manga_id == null) return null
 
+        val details = ChapterDetails.of(chapter)
         return handler.awaitOneOrNullExecutable(inTransaction = true) {
             chaptersQueries.insert(
                 mangaId = chapter.manga_id!!,
                 url = chapter.url,
                 name = chapter.name,
-                scanlator = chapter.scanlator,
+                scanlator = chapter.scanlator.scanlatorKey(),
                 read = chapter.read,
                 bookmark = chapter.bookmark,
                 lastPageRead = chapter.last_page_read.toLong(),
@@ -170,6 +189,15 @@ class ChapterRepositoryImpl(private val handler: DatabaseHandler) : ChapterRepos
                 dateFetch = chapter.date_fetch,
                 dateUpload = chapter.date_upload,
                 memo = memoAdapter.encode(chapter.memo),
+                volume = details.volume,
+                language = details.language,
+                contentAccess = details.contentAccess.code,
+                unlockAt = details.contentAccess.unlockAtMillis,
+                note = details.note,
+                thumbnailUrl = details.thumbnail?.url,
+                thumbnailRatio = details.thumbnail?.aspectRatio,
+                views = details.stats.views,
+                likes = details.stats.likes,
             )
             chaptersQueries.selectLastInsertedRowId()
         }
@@ -178,11 +206,12 @@ class ChapterRepositoryImpl(private val handler: DatabaseHandler) : ChapterRepos
     override suspend fun insertBulk(chapters: List<Chapter>) =
         handler.await(true) {
             chapters.map { chapter ->
+                val details = ChapterDetails.of(chapter)
                 chaptersQueries.insert(
                     mangaId = chapter.manga_id!!,
                     url = chapter.url,
                     name = chapter.name,
-                    scanlator = chapter.scanlator,
+                    scanlator = chapter.scanlator.scanlatorKey(),
                     read = chapter.read,
                     bookmark = chapter.bookmark,
                     lastPageRead = chapter.last_page_read.toLong(),
@@ -192,6 +221,15 @@ class ChapterRepositoryImpl(private val handler: DatabaseHandler) : ChapterRepos
                     dateFetch = chapter.date_fetch,
                     dateUpload = chapter.date_upload,
                     memo = memoAdapter.encode(chapter.memo),
+                    volume = details.volume,
+                    language = details.language,
+                    contentAccess = details.contentAccess.code,
+                    unlockAt = details.contentAccess.unlockAtMillis,
+                    note = details.note,
+                    thumbnailUrl = details.thumbnail?.url,
+                    thumbnailRatio = details.thumbnail?.aspectRatio,
+                    views = details.stats.views,
+                    likes = details.stats.likes,
                 )
                 val lastInsertId = chaptersQueries.selectLastInsertedRowId().executeAsOne()
                 chapter.copy().apply { id = lastInsertId }

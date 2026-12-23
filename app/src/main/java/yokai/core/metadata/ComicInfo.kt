@@ -41,7 +41,7 @@ fun getComicInfo(
         colorist = null,
         letterer = null,
         coverArtist = null,
-        translator = chapter.scanlator?.let { ComicInfo.Translator(it.stripNonValidXML1_0Characters()) },
+        translator = chapter.scanlator?.takeIf { it.isNotBlank() }?.let { ComicInfo.Translator(it.stripNonValidXML1_0Characters()) },
         genre = manga.genre?.let { ComicInfo.Genre(it.stripNonValidXML1_0Characters()) },
         tags = null,
         web = ComicInfo.Web(urls.joinToString(" ")),
@@ -246,6 +246,8 @@ enum class ComicInfoPublishingStatus(
     PUBLISHING_FINISHED("Publishing finished", SManga.PUBLISHING_FINISHED),
     CANCELLED("Cancelled", SManga.CANCELLED),
     ON_HIATUS("On hiatus", SManga.ON_HIATUS),
+    DROPPED("Dropped", SManga.DROPPED),
+    UPCOMING("Upcoming", SManga.UPCOMING),
     UNKNOWN("Unknown", SManga.UNKNOWN),
     ;
 
