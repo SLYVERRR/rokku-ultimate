@@ -332,6 +332,8 @@ class MigrationListController(bundle: Bundle? = null) :
                                 adapter?.sourceFinished()
                             }
                         }
+                    }
+                }
             }.awaitAll()
         }
     }

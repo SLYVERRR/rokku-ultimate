@@ -80,8 +80,6 @@ class LibraryUpdateNotifier(private val context: Context) {
         }
     }
 
-    private var lastProgressUpdate = 0L
-
     /**
      * Shows the notification containing the currently updating manga and the progress.
      *
