@@ -57,6 +57,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.window.layout.DisplayFeature
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
+import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import co.touchlab.kermit.Logger
 import com.bluelinelabs.conductor.Conductor
 import com.bluelinelabs.conductor.Controller
@@ -179,7 +180,8 @@ import android.R as AR
 open class MainActivity : BaseActivity<MainActivityBinding>() {
 
     protected lateinit var router: Router
-    private var recreatingForSettingsChange = false
+    var recreatingForSettingsChange = false
+        private set
 
     protected val searchDrawable by lazy { contextCompatDrawable(R.drawable.ic_search_24dp) }
     protected val backDrawable by lazy { contextCompatDrawable(R.drawable.ic_arrow_back_24dp) }
@@ -302,6 +304,11 @@ open class MainActivity : BaseActivity<MainActivityBinding>() {
 
         super.onCreate(savedInstanceState)
 
+        // Creating the GPU device blocks its caller, so it's done before the reader asks for it
+        lifecycleScope.launchIO {
+            if (basePreferences.highQualityRenderer().get()) runCatching { WebGpuRenderer.isAvailable }
+        }
+
         DiscordTokenStore.init(applicationContext)
         if (connectionsPreferences.enableDiscordRPC().get()) {
             DiscordRpcManager.setEngineActivity(this)
@@ -371,8 +378,7 @@ open class MainActivity : BaseActivity<MainActivityBinding>() {
                         ) &&
                     actionMode == null &&
                     !(
-                        binding.searchToolbar.hasExpandedActionView() && binding.cardFrame.isVisible &&
-                            controller !is SearchControllerInterface
+                        binding.searchToolbar.hasExpandedActionView() && binding.cardFrame.isVisible
                         )
                 ) {
                     controllerHandlesBackPress = true
@@ -1113,7 +1119,7 @@ open class MainActivity : BaseActivity<MainActivityBinding>() {
     fun showComposeDialog(content: @Composable (dismiss: () -> Unit) -> Unit) {
         attachDialogHost()
         lifecycleScope.launch {
-            dialogHostState.dialog<Unit> { cont -> content { cont.resume(Unit) } }
+            dialogHostState.dialog<Unit> { cont -> content { if (cont.isActive) cont.resume(Unit) } }
         }
     }
 
@@ -1264,6 +1270,14 @@ open class MainActivity : BaseActivity<MainActivityBinding>() {
     private fun Intent.isAddExtensionStoreIntent(): Boolean {
         return (scheme == "tachiyomi" && data?.host == "add-repo") ||
             (scheme == "mihon" && data?.host == "extension-store")
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // Setting the attributes again after the window is added clears PRIVATE_FLAG_APP_PROGRESS_GENERATION_ALLOWED,
+        // so SystemUI sends the progress of the back gesture. ColorOS 17 keeps the touches at the screen edges for
+        // itself, which leaves the app unable to work it out and the predictive back animation not following the finger.
+        window.attributes = window.attributes
     }
 
     override fun onProvideAssistContent(outContent: AssistContent) {
@@ -1843,8 +1857,6 @@ interface TabbedInterface
 interface HingeSupportedController {
     fun updateForHinge()
 }
-
-interface SearchControllerInterface : FloatingSearchInterface, SmallToolbarInterface
 
 interface FloatingSearchInterface {
     fun searchTitle(title: String?): String? {

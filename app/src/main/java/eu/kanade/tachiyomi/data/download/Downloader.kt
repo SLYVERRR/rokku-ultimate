@@ -64,6 +64,7 @@ import yokai.domain.download.DownloadPreferences
 import yokai.i18n.MR
 import yokai.util.lang.getString
 import java.io.File
+import java.io.IOException
 import java.util.*
 import java.util.zip.*
 
@@ -289,7 +290,8 @@ class Downloader(
         }
 
         val source = sourceManager.get(manga.source) as? HttpSource ?: return@launchIO
-        val wasEmpty = queueState.value.isEmpty()
+        // Failed downloads stay in the queue, and waiting for them would hold all the new ones
+        val wasIdle = queueState.value.all { it.status == Download.State.ERROR }
         // Called in background thread, the operation can be slow with SAF.
         val chaptersWithoutDir = async {
             val existingNames = provider.findMangaDir(manga, source)
@@ -319,7 +321,7 @@ class Downloader(
             addAllToQueue(chaptersToQueue)
 
             // Start downloader if needed
-            if (autoStart && wasEmpty) {
+            if (autoStart && wasIdle) {
                 val queuedDownloads = queueState.value.count { it.source !is UnmeteredSource }
                 val maxDownloadsFromSource = queueState.value
                     .groupBy { it.source }
@@ -450,7 +452,7 @@ class Downloader(
             if (preferences.saveChaptersAsCBZ().get()) {
                 archiveChapter(mangaDir, chapterDirname, tmpDir)
             } else {
-                tmpDir.renameTo(chapterDirname)
+                finishFile(tmpDir, mangaDir, chapterDirname)
             }
             cache.addChapter(chapterDirname, mangaDir, download.manga)
 
@@ -684,8 +686,23 @@ class Downloader(
                 writer.write(file)
             }
         }
-        zip.renameTo("$dirname.cbz")
+        try {
+            finishFile(zip, mangaDir, "$dirname.cbz")
+        } catch (e: IOException) {
+            zip.delete()
+            throw e
+        }
         tmpDir.delete()
+    }
+
+    /**
+     * Gives a finished download its final name. The rename also fails when the chapter was already
+     * downloaded under that name, and then nothing is lost.
+     */
+    private fun finishFile(file: UniFile, mangaDir: UniFile, name: String) {
+        if (!file.renameTo(name) && mangaDir.findFile(name) == null) {
+            throw IOException("Failed to rename the downloaded chapter to $name")
+        }
     }
 
     /**

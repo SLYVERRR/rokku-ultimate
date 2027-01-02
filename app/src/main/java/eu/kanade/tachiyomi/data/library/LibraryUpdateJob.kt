@@ -153,7 +153,10 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
     private val extraScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val emitScope = MainScope()
 
-    private val mangaToUpdate = Collections.synchronizedList(mutableListOf<LibraryManga>())
+    // Guards mangaToUpdate and mangaToUpdateMap, since categories can be added while sources are being updated
+    private val queueLock = Any()
+
+    private val mangaToUpdate = mutableListOf<LibraryManga>()
 
     private val mangaToUpdateMap = ConcurrentHashMap<Long, List<LibraryManga>>()
 
@@ -204,42 +207,42 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
             }
 
             // Find a running manual worker. If exists, try again later
-            if (instance != null) {
+            if (instance?.get() != null) {
                 return Result.retry()
             }
         }
 
         tryToSetForeground()
 
-        instance = WeakReference(this)
-
-        val target = inputData.getString(KEY_TARGET)?.let { Target.valueOf(it) } ?: Target.CHAPTERS
-
-        // If this is a chapter update, set the last update time to now
-        if (target == Target.CHAPTERS) {
-            preferences.libraryUpdateLastTimestamp().set(Date().time)
-        }
-
-        val savedMangasList = inputData.getLongArray(KEY_MANGAS)?.asList()?.plus(extraManga)
-        extraManga = emptyList()
-
-        val mangaList = (
-            if (savedMangasList != null) {
-                val mangas =
-                    getLibraryManga.await()
-                        .filter { it.manga.id in savedMangasList }
-                        .distinctBy { it.manga.id }
-                val categoryId = inputData.getInt(KEY_CATEGORY, -1)
-                if (categoryId > -1) categoryIds.add(categoryId)
-                mangas
-            } else {
-                getMangaToUpdate()
-            }
-            ).sortedBy { it.manga.title }
-        Logger.i { "Library update target=$target entries=${mangaList.size}" }
-
         return withIOContext {
             try {
+                instance = WeakReference(this@LibraryUpdateJob)
+
+                val target = inputData.getString(KEY_TARGET)?.let { Target.valueOf(it) } ?: Target.CHAPTERS
+
+                // If this is a chapter update, set the last update time to now
+                if (target == Target.CHAPTERS) {
+                    preferences.libraryUpdateLastTimestamp().set(Date().time)
+                }
+
+                val savedMangasList = inputData.getLongArray(KEY_MANGAS)?.asList()?.plus(extraManga)
+                extraManga = emptyList()
+
+                val mangaList = (
+                    if (savedMangasList != null) {
+                        val mangas =
+                            getLibraryManga.await()
+                                .filter { it.manga.id in savedMangasList }
+                                .distinctBy { it.manga.id }
+                        val categoryId = inputData.getInt(KEY_CATEGORY, -1)
+                        if (categoryId > -1) categoryIds.add(categoryId)
+                        mangas
+                    } else {
+                        getMangaToUpdate()
+                    }
+                    ).sortedBy { it.manga.title }
+                Logger.i { "Library update target=$target entries=${mangaList.size}" }
+
                 launchTarget(target, mangaList)
                 Result.success()
             } catch (e: Exception) {
@@ -279,13 +282,16 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
     }
 
     private suspend fun updateChaptersJob(mangaToAdd: List<LibraryManga>) {
-        mangaToUpdate.addAll(mangaToAdd)
-        mangaToUpdateMap.putAll(mangaToAdd.groupBy { it.manga.source })
-        checkIfMassiveUpdate()
+        val sources = synchronized(queueLock) {
+            mangaToUpdate.addAll(mangaToAdd)
+            mangaToUpdateMap.putAll(mangaToAdd.groupBy { it.manga.source })
+            checkIfMassiveUpdate()
+            mangaToUpdateMap.keys.toList()
+        }
         coroutineScope {
-            val sourcesBySize = mangaToUpdateMap.entries
-                .sortedByDescending { it.value.size }
-                .map { it.key }
+            val sourcesBySize = synchronized(queueLock) {
+                sources.sortedByDescending { mangaToUpdateMap[it]?.size ?: 0 }
+            }
             val list = sourcesBySize.map { source ->
                 async {
                     try {
@@ -608,7 +614,6 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
     }
 
     private suspend fun updateMangaInSource(source: Long): Boolean {
-        if (mangaToUpdateMap[source] == null) return false
         val sourceObj = sourceManager.get(source) as? CatalogueSource ?: return false
         val prefConcurrency = libraryPreferences.parallelMangaPerSourceLimit().get().coerceAtLeast(1)
         val perSourceConcurrency = if (sourceObj is UnmeteredSource) {
@@ -623,10 +628,18 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         val circuitBreakReason = AtomicReference<String?>(null)
         var processedCount = 0
         while (true) {
-            val currentList = mangaToUpdateMap[source].orEmpty()
-            if (processedCount >= currentList.size) break
-            val batch = currentList.subList(processedCount, currentList.size).toList()
-            processedCount = currentList.size
+            val batch = synchronized(queueLock) {
+                val currentList = mangaToUpdateMap[source].orEmpty()
+                if (processedCount >= currentList.size) {
+                    mangaToUpdateMap[source] = emptyList()
+                    emptyList()
+                } else {
+                    val slice = currentList.subList(processedCount, currentList.size).toList()
+                    processedCount = currentList.size
+                    slice
+                }
+            }
+            if (batch.isEmpty()) break
             coroutineScope {
                 batch.map { manga ->
                     async {
@@ -637,7 +650,7 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                                 mangaToUpdate.size,
                             )
                             failedUpdates[manga.manga] =
-                                "Source unresponsive (${circuitBreakReason.get() ?: "repeated failures"})"
+                                context.getString(MR.strings.source_unreachable_skipped)
                             return@async
                         }
                         sourceSemaphore.withPermit {
@@ -648,7 +661,7 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                                     mangaToUpdate.size,
                                 )
                                 failedUpdates[manga.manga] =
-                                    "Source unresponsive (${circuitBreakReason.get() ?: "repeated failures"})"
+                                    context.getString(MR.strings.source_unreachable_skipped)
                                 return@withPermit
                             }
                             val shouldDownload = manga.manga.shouldDownloadNewChapters(preferences)
@@ -689,7 +702,6 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                 }.awaitAll()
             }
         }
-        mangaToUpdateMap[source] = emptyList()
         return sourceHasDownloads.get()
     }
 
@@ -895,30 +907,18 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
     private suspend fun getMangaToUpdate(categoryId: Int): List<LibraryManga> {
         val libraryManga = getLibraryManga.await()
 
-        val listToUpdate = if (categoryId != -1) {
+        if (categoryId != -1) {
             categoryIds.add(categoryId)
-            libraryManga.filter { it.category == categoryId }
-        } else {
-            val categoriesToUpdate =
-                preferences.libraryUpdateCategories().get().map(String::toInt)
-            if (categoriesToUpdate.isNotEmpty()) {
-                categoryIds.addAll(categoriesToUpdate)
-                libraryManga.filter { it.category in categoriesToUpdate }.distinctBy { it.manga.id }
-            } else {
-                categoryIds.addAll(getCategories.await().mapNotNull { it.id } + 0)
-                libraryManga.distinctBy { it.manga.id }
-            }
+            return libraryManga.filter { it.category == categoryId }
         }
 
-        val categoriesToExclude =
-            preferences.libraryUpdateCategoriesExclude().get().map(String::toInt)
-        val listToExclude = if (categoriesToExclude.isNotEmpty() && categoryId == -1) {
-            libraryManga.filter { it.category in categoriesToExclude }.toSet()
-        } else {
-            emptySet()
-        }
+        val categoriesToUpdate = preferences.libraryUpdateCategories().get().map(String::toInt)
+        categoryIds.addAll(categoriesToUpdate.ifEmpty { getCategories.await().mapNotNull { it.id } + 0 })
 
-        return listToUpdate.minus(listToExclude)
+        return libraryManga.inCategories(
+            included = categoriesToUpdate.toSet(),
+            excluded = preferences.libraryUpdateCategoriesExclude().get().map(String::toInt).toSet(),
+        )
     }
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
@@ -988,33 +988,28 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         }
     }
 
-    private fun addManga(mangaToAdd: List<LibraryManga>) {
-        val existing = synchronized(mangaToUpdate) { mangaToUpdate.toHashSet() }
+    private fun addManga(mangaToAdd: List<LibraryManga>) = synchronized(queueLock) {
+        val existing = mangaToUpdate.toHashSet()
         val distinctManga = mangaToAdd.filter { it !in existing }
         mangaToUpdate.addAll(distinctManga)
         checkIfMassiveUpdate()
-        distinctManga.groupBy { it.manga.source }.forEach {
+        distinctManga.groupBy { it.manga.source }.forEach { (source, mangas) ->
             // if added queue items is a new source not in the async list or an async list has
             // finished running
-            if (mangaToUpdateMap[it.key].isNullOrEmpty()) {
-                mangaToUpdateMap[it.key] = it.value
-                extraScope.launch {
-                    extraDeferredJobs.add(
-                        async(Dispatchers.IO) {
-                            val hasDLs = try {
-                                requestSemaphore.withPermit { updateMangaInSource(it.key) }
-                            } catch (e: Exception) {
-                                false
-                            }
-                            if (hasDLs) {
-                                hasDownloads.set(true)
-                            }
-                        },
-                    )
+            if (mangaToUpdateMap[source].isNullOrEmpty()) {
+                mangaToUpdateMap[source] = mangas
+                extraDeferredJobs += extraScope.async {
+                    val hasDLs = try {
+                        requestSemaphore.withPermit { updateMangaInSource(source) }
+                    } catch (e: Exception) {
+                        false
+                    }
+                    if (hasDLs) {
+                        hasDownloads.set(true)
+                    }
                 }
             } else {
-                val list = mangaToUpdateMap[it.key] ?: emptyList()
-                mangaToUpdateMap[it.key] = (list + it.value)
+                mangaToUpdateMap[source] = mangaToUpdateMap[source].orEmpty() + mangas
             }
         }
     }
@@ -1040,12 +1035,6 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         private const val PER_MANGA_UPDATE_TIMEOUT_MS = 45_000L
 
         /**
-         * After this many entries in a row fail because their source can't be reached, the rest of that source is
-         * skipped for this update instead of each waiting for its own network timeout.
-         */
-        private const val SOURCE_UNREACHABLE_THRESHOLD = 3
-
-        /**
          * Key for category to update.
          */
         private const val KEY_CATEGORY = "category"
@@ -1057,6 +1046,12 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         private const val KEY_TARGET = "target"
 
         private const val KEY_MANGAS = "mangas"
+
+        /**
+         * WorkManager rejects input data over 10 KB. The rest of a longer list is only kept in memory, so it's lost if
+         * the app is closed before the update starts.
+         */
+        private const val MAX_SAVED_MANGAS = 1000
 
         private var instance: WeakReference<LibraryUpdateJob>? = null
 
@@ -1201,15 +1196,9 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
             category?.id?.let { id ->
                 builder.putInt(KEY_CATEGORY, id)
                 if (mangaToUse != null) {
-                    builder.putLongArray(
-                        KEY_MANGAS,
-                        mangaToUse.firstOrNull()?.manga?.id?.let { longArrayOf(it) } ?: longArrayOf(),
-                    )
-                    extraManga = if (mangaToUse.size > 1) {
-                        mangaToUse.subList(1, mangaToUse.size).mapNotNull { it.manga.id }
-                    } else {
-                        emptyList()
-                    }
+                    val mangaIds = mangaToUse.mapNotNull { it.manga.id }
+                    builder.putLongArray(KEY_MANGAS, mangaIds.take(MAX_SAVED_MANGAS).toLongArray())
+                    extraManga = mangaIds.drop(MAX_SAVED_MANGAS)
                 }
             }
             val inputData = builder.build()
@@ -1241,6 +1230,18 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                 }
         }
     }
+}
+
+/**
+ * The entries to update, each one once. The library has one row per category an entry is in, so being in an
+ * [excluded] category counts even when another row is in an [included] one.
+ *
+ * @param included the categories to update, or empty for all of them.
+ */
+internal fun List<LibraryManga>.inCategories(included: Set<Int>, excluded: Set<Int>): List<LibraryManga> {
+    val excludedIds = filter { it.category in excluded }.mapTo(HashSet()) { it.manga.id }
+    return filter { (included.isEmpty() || it.category in included) && it.manga.id !in excludedIds }
+        .distinctBy { it.manga.id }
 }
 
 /**

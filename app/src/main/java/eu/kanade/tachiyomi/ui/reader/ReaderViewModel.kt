@@ -56,6 +56,7 @@ import eu.kanade.tachiyomi.util.system.localeContext
 import eu.kanade.tachiyomi.util.system.withIOContext
 import eu.kanade.tachiyomi.util.system.withUIContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -154,6 +155,8 @@ class ReaderViewModel(
      * The time the chapter was started reading
      */
     private var chapterReadStartTime: Long? = null
+
+    private val finishWatcher = ChapterFinishWatcher(viewModelScope)
 
     /**
      * Relay used when loading prev/next chapter needed to lock the UI (with a dialog).
@@ -396,11 +399,11 @@ class ReaderViewModel(
     private fun loadNewChapter(chapter: ReaderChapter) {
         val loader = loader ?: return
 
+        flushReadTimer()
+        restartReadTimer()
+
         viewModelScope.launchIO {
             Logger.d { "Loading ${chapter.chapter.url}" }
-
-            flushReadTimer()
-            restartReadTimer()
 
             try {
                 loadChapter(loader, chapter)
@@ -468,10 +471,10 @@ class ReaderViewModel(
         return lastPage
     }
 
-    fun toggleRead(chapter: Chapter) {
+    fun toggleRead(chapter: Chapter): Job {
         chapter.read = !chapter.read
         val lastPageToSave = if (chapter.read) chapter.last_page_read.toLong() else 0L
-        viewModelScope.launchNonCancellableIO {
+        return viewModelScope.launchNonCancellableIO {
             updateChapter.await(
                 ChapterUpdate(
                     id = chapter.id!!,
@@ -483,9 +486,9 @@ class ReaderViewModel(
             )
         }
     }
-    fun toggleBookmark(chapter: Chapter) {
+    fun toggleBookmark(chapter: Chapter): Job {
         chapter.bookmark = !chapter.bookmark
-        viewModelScope.launchNonCancellableIO {
+        return viewModelScope.launchNonCancellableIO {
             updateChapter.await(
                 ChapterUpdate(
                     id = chapter.id!!,
@@ -545,10 +548,20 @@ class ReaderViewModel(
         val currentChapters = state.value.viewerChapters ?: return
 
         val selectedChapter = page.chapter
+        // A double page is reported by its first page. Keep the second one when it was the page requested, so going
+        // back to single pages after a rotation doesn't go back a page.
+        val showsRequestedPage = hasExtraPage && selectedChapter.requestedPage == page.index + 1
+        if (!showsRequestedPage) selectedChapter.requestedPage = page.index
 
         // Save last page read and mark as read if needed
-        viewModelScope.launchNonCancellableIO {
-            saveChapterProgress(selectedChapter, page, hasExtraPage)
+        lateinit var save: Job
+        val chapterFinished = finishWatcher.onPageSelected(page, hasExtraPage) {
+            // So this save can't overwrite the read flag with the one taken before the page loaded
+            save.join()
+            withIOContext { saveChapterProgress(selectedChapter, page, chapterFinished = true) }
+        }
+        save = viewModelScope.launchNonCancellableIO {
+            saveChapterProgress(selectedChapter, page, chapterFinished)
         }
 
         if (selectedChapter != currentChapters.currChapter) {
@@ -648,8 +661,7 @@ class ReaderViewModel(
      * Saves this [readerChapter]'s progress (last read page and whether it's read).
      * If incognito mode isn't on or has at least 1 tracker
      */
-    private suspend fun saveChapterProgress(readerChapter: ReaderChapter, page: ReaderPage, hasExtraPage: Boolean) {
-        readerChapter.requestedPage = readerChapter.chapter.last_page_read
+    private suspend fun saveChapterProgress(readerChapter: ReaderChapter, page: ReaderPage, chapterFinished: Boolean) {
         getChapter.awaitById(readerChapter.chapter.id!!)?.let { dbChapter ->
             readerChapter.chapter.bookmark = dbChapter.bookmark
         }
@@ -658,11 +670,7 @@ class ReaderViewModel(
         if (shouldTrack && page.status !is Page.State.Error) {
             readerChapter.chapter.last_page_read = page.index
             readerChapter.chapter.pages_left = (readerChapter.pages?.size ?: page.index) - page.index
-            // For double pages, check if the second to last page is doubled up
-            if (
-                (readerChapter.pages?.lastIndex == page.index && page.firstHalf != true) ||
-                (hasExtraPage && readerChapter.pages?.lastIndex?.minus(1) == page.index)
-            ) {
+            if (chapterFinished) {
                 onChapterReadComplete(readerChapter)
             }
 
@@ -712,26 +720,26 @@ class ReaderViewModel(
     }
 
     fun flushReadTimer() {
-        getCurrentChapter()?.let {
-            viewModelScope.launchNonCancellableIO {
-                saveChapterHistory(it)
-            }
+        val readerChapter = getCurrentChapter() ?: return
+        // Taken before launching, since the timer may be restarted before the coroutine runs
+        val endTime = Date().time
+        val sessionReadDuration = chapterReadStartTime?.let { endTime - it } ?: 0
+        chapterReadStartTime = null
+        viewModelScope.launchNonCancellableIO {
+            saveChapterHistory(readerChapter, endTime, sessionReadDuration)
         }
     }
 
     /**
      * Saves this [readerChapter] last read history.
      */
-    private suspend fun saveChapterHistory(readerChapter: ReaderChapter) {
+    private suspend fun saveChapterHistory(readerChapter: ReaderChapter, endTime: Long, sessionReadDuration: Long) {
         if (isIncognitoModeForSource(manga?.source, preferences)) return
 
-        val endTime = Date().time
-        val sessionReadDuration = chapterReadStartTime?.let { endTime - it } ?: 0
         val history = History.create(readerChapter.chapter).apply {
             last_read = endTime
             time_read = sessionReadDuration
         }
-        chapterReadStartTime = null
         upsertHistory.await(history)
     }
 
@@ -955,19 +963,19 @@ class ReaderViewModel(
     }
 
     fun saveImages(firstPage: ReaderPage, secondPage: ReaderPage, isLTR: Boolean, @ColorInt bg: Int) {
-        viewModelScope.launch {
-            if (firstPage.status !is Page.State.Ready) return@launch
-            if (secondPage.status !is Page.State.Ready) return@launch
-            val manga = manga ?: return@launch
+        viewModelScope.launchNonCancellableIO {
+            if (firstPage.status !is Page.State.Ready) return@launchNonCancellableIO
+            if (secondPage.status !is Page.State.Ready) return@launchNonCancellableIO
+            val manga = manga ?: return@launchNonCancellableIO
             val context = Injekt.get<Application>()
 
             // Pictures directory.
-            val baseDir = storageManager.getPagesDirectory() ?: return@launch
+            val baseDir = storageManager.getPagesDirectory() ?: return@launchNonCancellableIO
             val destDir = if (preferences.folderPerManga().get()) {
-                baseDir.findFile(DiskUtil.buildValidFilename(manga.title))
+                baseDir.createDirectory(DiskUtil.buildValidFilename(manga.title))
             } else {
                 baseDir
-            } ?: return@launch
+            } ?: return@launchNonCancellableIO
 
             val notifier = SaveImageNotifier(context.localeContext)
             notifier.onClear()
@@ -978,6 +986,7 @@ class ReaderViewModel(
                 notifier.onComplete(file)
                 eventChannel.send(Event.SavedImage(SaveImageResult.Success(file)))
             } catch (e: Exception) {
+                notifier.onError(e.message)
                 eventChannel.send(Event.SavedImage(SaveImageResult.Error(e)))
             }
         }
@@ -1008,17 +1017,18 @@ class ReaderViewModel(
     }
 
     fun shareImages(firstPage: ReaderPage, secondPage: ReaderPage, isLTR: Boolean, @ColorInt bg: Int) {
-        viewModelScope.launch {
-            if (firstPage.status !is Page.State.Ready) return@launch
-            if (secondPage.status !is Page.State.Ready) return@launch
-            val manga = manga ?: return@launch
+        viewModelScope.launchNonCancellableIO {
+            if (firstPage.status !is Page.State.Ready) return@launchNonCancellableIO
+            if (secondPage.status !is Page.State.Ready) return@launchNonCancellableIO
+            val manga = manga ?: return@launchNonCancellableIO
             val context = Injekt.get<Application>()
 
             try {
-                val destDir = UniFile.fromFile(context.cacheDir)!!.findFile("shared_image")!!
+                val destDir = UniFile.fromFile(context.cacheDir)!!.createDirectory("shared_image")!!
                 val file = saveImages(firstPage, secondPage, isLTR, bg, destDir, manga)
                 eventChannel.send(Event.ShareImage(file, firstPage, secondPage))
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                eventChannel.send(Event.SavedImage(SaveImageResult.Error(e)))
             }
         }
     }

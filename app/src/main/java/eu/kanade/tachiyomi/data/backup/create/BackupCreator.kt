@@ -10,12 +10,14 @@ import eu.kanade.tachiyomi.data.backup.create.creators.CategoriesBackupCreator
 import eu.kanade.tachiyomi.data.backup.create.creators.ExtensionReposBackupCreator
 import eu.kanade.tachiyomi.data.backup.create.creators.MangaBackupCreator
 import eu.kanade.tachiyomi.data.backup.create.creators.PreferenceBackupCreator
+import eu.kanade.tachiyomi.data.backup.create.creators.SavedSearchBackupCreator
 import eu.kanade.tachiyomi.data.backup.create.creators.SourcesBackupCreator
 import eu.kanade.tachiyomi.data.backup.models.Backup
 import eu.kanade.tachiyomi.data.backup.models.BackupCategory
 import eu.kanade.tachiyomi.data.backup.models.BackupExtensionRepo
 import eu.kanade.tachiyomi.data.backup.models.BackupManga
 import eu.kanade.tachiyomi.data.backup.models.BackupPreference
+import eu.kanade.tachiyomi.data.backup.models.BackupSavedSearch
 import eu.kanade.tachiyomi.data.backup.models.BackupSource
 import eu.kanade.tachiyomi.data.backup.models.BackupSourcePreferences
 import eu.kanade.tachiyomi.domain.manga.models.Manga
@@ -42,6 +44,7 @@ class BackupCreator(
     private val preferenceBackupCreator: PreferenceBackupCreator = PreferenceBackupCreator(),
     private val sourcesBackupCreator: SourcesBackupCreator = SourcesBackupCreator(),
     private val extensionReposBackupCreator: ExtensionReposBackupCreator = ExtensionReposBackupCreator(),
+    private val savedSearchBackupCreator: SavedSearchBackupCreator = SavedSearchBackupCreator(),
     private val getManga: GetManga = Injekt.get(),
 ) {
 
@@ -60,14 +63,6 @@ class BackupCreator(
             file = if (isAutoBackup) {
                 // Get dir of file and create
                 val dir = UniFile.fromUri(context, uri)
-
-                // Delete older backups
-                val numberOfBackups = backupPreferences.numberOfBackups().get()
-                dir?.listFiles { _, filename -> Backup.filenameRegex.matches(filename) }
-                    .orEmpty()
-                    .sortedByDescending { it.name }
-                    .drop(numberOfBackups - 1)
-                    .forEach { it.delete() }
 
                 // Create new file to place backup
                 dir?.createFile(Backup.getBackupFilename())
@@ -101,6 +96,7 @@ class BackupCreator(
                             backupPreferences = backupAppPreferences(options),
                             backupSourcePreferences = backupSourcePreferences(options),
                             backupExtensionRepo = backupExtensionRepos(options),
+                            backupSavedSearches = backupSavedSearches(options),
                         ),
                     )
                     if (writer.isEmpty) {
@@ -117,6 +113,7 @@ class BackupCreator(
 
             if (isAutoBackup) {
                 backupPreferences.lastAutoBackupTimestamp().set(Instant.now().toEpochMilli())
+                deleteOlderBackups(uri, file)
             }
 
             return fileUri.toString()
@@ -143,6 +140,19 @@ class BackupCreator(
             backupSourcePreferences = backupSourcePreferences(options),
             backupExtensionRepo = backupExtensionRepos(options),
         )
+    }
+
+    private fun deleteOlderBackups(dirUri: Uri, newBackup: UniFile) {
+        try {
+            UniFile.fromUri(context, dirUri)
+                ?.listFiles { _, filename -> Backup.filenameRegex.matches(filename) }
+                .orEmpty()
+                .toList()
+                .olderBackups(newBackup, backupPreferences.numberOfBackups().get())
+                .forEach { it.delete() }
+        } catch (e: Exception) {
+            Logger.e(e) { "Failed to delete older backups" }
+        }
     }
 
     private suspend fun backupCategories(options: BackupOptions): List<BackupCategory> {
@@ -173,9 +183,23 @@ class BackupCreator(
         return preferenceBackupCreator.createSource(includePrivatePreferences = options.includePrivate)
     }
 
+    private suspend fun backupSavedSearches(options: BackupOptions): List<BackupSavedSearch> {
+        if (!options.sourcePrefs) return emptyList()
+
+        return savedSearchBackupCreator()
+    }
+
     private suspend fun backupExtensionRepos(options: BackupOptions): List<BackupExtensionRepo> {
         if (!options.extensionRepos) return emptyList()
 
         return extensionReposBackupCreator()
     }
 }
+
+/**
+ * The backups to delete so only [limit] are left, counting [newBackup], which is never one of them.
+ */
+internal fun List<UniFile>.olderBackups(newBackup: UniFile, limit: Int): List<UniFile> =
+    filter { it.name != newBackup.name }
+        .sortedByDescending { it.name }
+        .drop(limit - 1)
