@@ -8,6 +8,12 @@ The format is simplified version of [Keep a Changelog](https://keepachangelog.co
 - `Fixes` - Bugfixes
 - `Other` - Technical changes/updates
 
+## [1.10.12]
+
+### Changes
+- Synced upstream Rokku Nightly (r7750 @ dd47e3a7f), including Compose migrations for Settings, Categories, Migration, More menu, and Suggestions, plus backup merge/category/saved-search/private-track fixes, download queue fixes, reader last-page/chapter-list fixes, Cloudflare challenge fixes, ColorOS 17 predictive back fix, and ImageDecoder/WebGPUViewer updates
+- Ported all Rokku Ultimate customizations into the new Compose screens (Cloud Sync via WebDAV/SyncYomi/Google Drive, Category Vault toggle, Show Suggestions toggle, 6h default library update interval and concurrency limits, download concurrency limits, smooth autoscroll and gesture toggles, parallel bulk migration with 30 s per-source timeouts, library update circuit breaker, and Trust All extensions)
+
 ## [1.10.11]
 
 ### Changes
